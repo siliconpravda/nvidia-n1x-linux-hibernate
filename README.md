@@ -1,4 +1,6 @@
-# Linux hibernate on the Surface Laptop Ultra (NVIDIA N1X, GB20B GPU)
+# Waking a GPU that forgets everything
+
+**Linux hibernate on the NVIDIA N1X Surface laptop: 100 autonomous debugging iterations, a reverse-engineered firmware resume path, and the patches that make it work**
 
 This repository documents how hibernate (suspend to disk) was made to work on Linux on an ARM64
 Surface laptop with the NVIDIA N1X SoC and its integrated GB20B GPU, a machine on which it did not
@@ -53,6 +55,44 @@ to accept it.
 What was *not* achieved is listed under [Known limits](#known-limits). The main ones: it is one
 machine and one driver version, GPU memory compression had to be switched off, and the patches are
 research code.
+
+## The reverse engineering
+
+NVIDIA's kernel driver is open source, so most of the fix is ordinary patches to it. The GPU
+firmware (GSP-RM) is not, and the driver's hibernate failure was decided inside it. So the parts
+of the firmware that matter for hibernate were reverse engineered, and the hardware was traced
+live where code could not be read.
+
+What was worked out, with the evidence in [docs/REVERSE-ENGINEERING.md](docs/REVERSE-ENGINEERING.md):
+
+- **Suspend saves nothing on this chip.** The firmware's save/restore buffer stays empty and the
+  resume command never succeeds, with two driver generations and after a real power cycle.
+- **After the power cycle a fresh firmware is waiting for a cold start**, at a known place in its
+  init loop, while the restored kernel waits for a resume that will never come.
+- **Why a cold start from a restored kernel was refused** (status `0x40`): the kernel had freed a
+  microcode image the firmware asks for again. Found by following the status code back through
+  the firmware to two missing stores.
+- **What the firmware must be told again, and what it must not**: the full RPC record minus
+  suspend-path controls, minus display modeset transactions, plus state that is in no RPC at all.
+- **Why the display hung in half the resumes**: two replayed modeset transactions left the display
+  state machine between two supervisor stages. Found by tracing which replayed RPC changed which
+  register.
+- **Windows, partially**: the Windows driver package on the same machine uses the same boot code
+  byte for byte and does resume from S4. How it does so was not determined.
+
+So that others can check and continue this work, the repository includes:
+
+| | |
+|---|---|
+| [tools/firmware-analysis/](tools/firmware-analysis/) | the scripts and a step-by-step recipe to rebuild the firmware disassembly from NVIDIA's public driver package, so the addresses in the report can be looked up directly |
+| [data/display-traces/](data/display-traces/) | display register traces of good and hung resumes and of normal boots |
+| [scripts/debug/](scripts/debug/) | firmware log dump and decoder, and kernel log capture that survives a reset |
+
+Honest scope: this is **not** a full reverse engineering of the firmware. It covers the unload,
+boot, init and display paths that hibernate touches. The chip's early boot code is encrypted and
+was not read. The firmware itself, disassembly listings and Windows files are not in this
+repository, because they are not ours to publish; the recipe above produces them from files you
+already have.
 
 ## How it was done
 
@@ -123,6 +163,8 @@ and [docs/REVERSE-ENGINEERING.md](docs/REVERSE-ENGINEERING.md).
 | [scripts/debug/](scripts/debug/) | GSP firmware log dump + decoder, on-disk and EFI-variable kernel log readers, register reader |
 | [scripts/autoloop/](scripts/autoloop/) | the launcher and prompt of the autonomous loop |
 | [scripts/other-fixes/](scripts/other-fixes/) | earlier, separate fixes for the same laptop (audio, camera, keyboard backlight, mic-mute key, lid); included as they are, not documented here |
+| [tools/firmware-analysis/](tools/firmware-analysis/) | scripts and recipe to reproduce the firmware disassembly; helper scripts for the Windows driver |
+| [data/display-traces/](data/display-traces/) | display register traces (our own measurements) |
 | [system/](system/) | the configuration files installed on the system (systemd drop-ins, logind, polkit, modprobe, GRUB generator, GNOME Shell extension) |
 
 ## What is deliberately not here
