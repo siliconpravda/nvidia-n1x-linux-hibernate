@@ -1,0 +1,81 @@
+--- src/nvidia/src/kernel/gpu/gpu_suspend.c.bak-iter46	2026-12-04 14:04:59.224014642 -0500
++++ src/nvidia/src/kernel/gpu/gpu_suspend.c	2026-12-04 17:51:37.253179373 -0500
+@@ -154,6 +154,7 @@
+ 
+ extern void surface_hib_probe_phys(unsigned long long base, unsigned long long size, const char *tag); /* nv.c */
+ extern int surface_hib_bootmode; /* nv.c */
++extern int surface_hib_cold_normal; /* kernel_gsp_gh100.c */
+ 
+ static void
+ _surfaceHibProbeWpr
+@@ -403,6 +404,23 @@
+             }
+         }
+ 
++        //
++        // surface-hib (iter46): bootmode=4 = boot GSP-RM exactly like the first
++        // driver load (normal GSP arguments: no IN_PM_TRANSITION flag, dmem
++        // stack; boot mode NORMAL), then GSP_INIT. hibsess45a showed that the
++        // cold GSP-RM fails GSP_INIT with 0x40 only because the PM-transition
++        // flag sends it down its resume path (bindata loader not registered).
++        //
++        surface_hib_cold_normal = 0;
++        if ((surface_hib_bootmode == 4) && pGpu->pGpuArch->bGpuArchIsZeroFb &&
++            (bootMode != KGSP_BOOT_MODE_GC6_EXIT))
++        {
++            NV_PRINTF(LEVEL_ERROR, "surface-hib: cold-normal: bootMode 0x%x -> NORMAL with normal GSP arguments (bootmode=4)\n", bootMode);
++            kgspPopulateGspRmInitArgs(pGpu, pKernelGsp, NULL);
++            bootMode = KGSP_BOOT_MODE_NORMAL;
++            surface_hib_cold_normal = 1;
++        }
++
+         status = kgspPrepareForBootstrap_HAL(pGpu, pKernelGsp, bootMode);
+         if (status != NV_OK)
+         {
+@@ -432,6 +450,7 @@
+             }
+             status = fbStatus;
+         }
++        surface_hib_cold_normal = 0;
+         if (status != NV_OK)
+         {
+             NV_PRINTF(LEVEL_ERROR, "GSP boot failed at resume (bootMode 0x%x): 0x%x\n", bootMode, status);
+--- src/nvidia/src/kernel/gpu/gsp/arch/hopper/kernel_gsp_gh100.c.bak-iter46	2026-12-04 16:49:17.968967857 -0500
++++ src/nvidia/src/kernel/gpu/gsp/arch/hopper/kernel_gsp_gh100.c	2026-12-04 17:51:37.253316046 -0500
+@@ -931,6 +931,7 @@
+  *         Appropriate NV_ERR_xxx value otherwise.
+  */
+ extern int surface_hib_bootmode; /* nv.c */
++int surface_hib_cold_normal = 0; /* set by gpu_suspend.c around the resume bootstrap (bootmode=4) */
+ NV_STATUS GspMsgQueueSurfaceHibReinit(OBJGPU *pGpu, MESSAGE_QUEUE_INFO *pMQI);
+ NV_STATUS kgspSurfaceHibPrepareInit(OBJGPU *pGpu, KernelGsp *pKernelGsp);
+ void kgspSurfaceHibFreeInit(OBJGPU *pGpu, KernelGsp *pKernelGsp);
+@@ -1116,7 +1117,7 @@
+ 
+     NV_PRINTF(LEVEL_INFO, "Waiting for GSP fw RM to be ready...\n");
+ 
+-    if (bootMode == KGSP_BOOT_MODE_NORMAL)
++    if ((bootMode == KGSP_BOOT_MODE_NORMAL) && !surface_hib_cold_normal)
+     {
+         //
+         // For normal boot, link the status queue.
+@@ -1129,7 +1130,7 @@
+         //
+         NV_ASSERT_OK_OR_RETURN(kgspSendInitRpcs(pGpu, pKernelGsp));
+     }
+-    else if ((surface_hib_bootmode == 3) && pGpu->pGpuArch->bGpuArchIsZeroFb)
++    else if (surface_hib_cold_normal || ((surface_hib_bootmode == 3) && pGpu->pGpuArch->bGpuArchIsZeroFb))
+     {
+         //
+         // surface-hib (iter35): after a hibernate through a real reset the FMC
+--- kernel-open/nvidia/nv.c.bak-iter46	2026-12-04 16:00:17.710510515 -0500
++++ kernel-open/nvidia/nv.c	2026-12-04 17:51:37.253468238 -0500
+@@ -5617,7 +5617,7 @@
+  */
+ int surface_hib_bootmode = 0;
+ module_param(surface_hib_bootmode, int, 0644);
+-MODULE_PARM_DESC(surface_hib_bootmode, "surface-hib: GSP boot mode on hibernate resume: 0=SR_RESUME (vendor), 1=WPR-in-sysmem, 2=SR_RESUME then WPR-in-sysmem fallback, 3=after a non-NORMAL boot send GSP_INIT (cold GSP-RM) instead of waiting for RESUME_DONE");
++MODULE_PARM_DESC(surface_hib_bootmode, "surface-hib: GSP boot mode on hibernate resume: 0=SR_RESUME (vendor), 1=WPR-in-sysmem, 2=SR_RESUME then WPR-in-sysmem fallback, 4=boot GSP as NORMAL with normal args then GSP_INIT (cold-normal), 3=after a non-NORMAL boot send GSP_INIT (cold GSP-RM) instead of waiting for RESUME_DONE");
+ 
+ /*
+  * surface-hib (iter27): read-only probe of a physical range that is not System RAM (the GSP WPR

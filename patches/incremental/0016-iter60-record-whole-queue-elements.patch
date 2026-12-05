@@ -1,0 +1,130 @@
+--- src/ogkm-615.71.09/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c.bak-iter60	2026-12-04 19:21:13.446208377 -0500
++++ src/ogkm-615.71.09/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c	2026-12-04 19:21:25.780343776 -0500
+@@ -554,6 +554,7 @@
+     NvU8  bHasSeq;
+     NvU8  bWaited;
+     NvU32 length;
++    NvU32 copyLen; /* iter60: bytes really sent (whole queue elements), >= length */
+     NvU8  data[];
+ } SURFACE_HIB_REC;
+ 
+@@ -577,7 +578,7 @@
+ {
+     if (r->pPrev) r->pPrev->pNext = r->pNext; else s_shRecHead = r->pNext;
+     if (r->pNext) r->pNext->pPrev = r->pPrev; else s_shRecTail = r->pPrev;
+-    s_shRecBytes -= r->length;
++    s_shRecBytes -= r->copyLen;
+     s_shRecLive--;
+     s_shRecPruned++;
+     portMemFree(r);
+@@ -626,6 +627,7 @@
+     SURFACE_HIB_REC *r;
+     SURFACE_HIB_REC t;
+     NvBool bWasRecorded = s_shLastRecorded;
++    NvU32 copyLen;
+ 
+     s_shLastRecorded = NV_FALSE;
+     if ((surface_hib_rpcrec == 0) || s_shRecReplaying || s_shRecBroken)
+@@ -635,6 +637,24 @@
+     if ((h->length < sizeof(*h)) || (h->length > pRpc->maxRpcSize))
+         return;
+ 
++    /*
++     * iter60: the header length of GSP_RM_ALLOC does not include the alloc
++     * params (rpcRmApiAlloc_GSP), but the queue sends whole elements, so
++     * GSP-RM reads them anyway. Record what is really sent.
++     */
++    copyLen = h->length;
++    if (pRpc->pMessageQueueInfo != NULL)
++    {
++        NvU32 hdr = (NvU32)pRpc->pMessageQueueInfo->queueElementHdrSize;
++        NvU32 emin = (NvU32)pRpc->pMessageQueueInfo->queueElementSizeMin;
++        if ((emin != 0) && (emin > hdr))
++            copyLen = NV_ALIGN_UP(hdr + h->length, emin) - hdr;
++        if (copyLen > pRpc->maxRpcSize)
++            copyLen = pRpc->maxRpcSize;
++        if (copyLen < h->length)
++            copyLen = h->length;
++    }
++
+     s_shRecTotal++;
+     portMemSet(&t, 0, sizeof(t));
+     t.func = h->function;
+@@ -702,14 +722,14 @@
+         return;
+     }
+ 
+-    if (s_shRecBytes + h->length > SURFACE_HIB_REC_MAX_BYTES)
++    if (s_shRecBytes + copyLen > SURFACE_HIB_REC_MAX_BYTES)
+     {
+         s_shRecBroken = NV_TRUE;
+         NV_PRINTF(LEVEL_ERROR, "surface-hib: rpcrec: over %llu bytes, recording stopped (no replay)\n",
+                   (NvU64)SURFACE_HIB_REC_MAX_BYTES);
+         return;
+     }
+-    r = portMemAllocNonPaged(sizeof(*r) + h->length);
++    r = portMemAllocNonPaged(sizeof(*r) + copyLen);
+     if (r == NULL)
+     {
+         s_shRecBroken = NV_TRUE;
+@@ -720,12 +740,13 @@
+     r->bHasSeq = bHasSeq;
+     r->seq = h->sequence;
+     r->length = h->length;
+-    portMemCopy(r->data, h->length, h, h->length);
++    r->copyLen = copyLen;
++    portMemCopy(r->data, copyLen, h, copyLen);
+     r->pNext = NULL;
+     r->pPrev = s_shRecTail;
+     if (s_shRecTail) s_shRecTail->pNext = r; else s_shRecHead = r;
+     s_shRecTail = r;
+-    s_shRecBytes += r->length;
++    s_shRecBytes += r->copyLen;
+     s_shRecLive++;
+     s_shLastRecorded = NV_TRUE;
+ }
+@@ -777,7 +798,7 @@
+             top[i].func = r->func; top[i].cmd = r->cmd; top[i].n = 0; top[i].bytes = 0;
+             nTop++;
+         }
+-        top[i].n++; top[i].bytes += r->length;
++        top[i].n++; top[i].bytes += r->copyLen;
+     }
+     for (k = 0; k < 16; k++)
+     {
+@@ -5694,7 +5715,7 @@
+         do
+         {
+             NvU32 seq = 0;
+-            portMemCopy(h, r->length, r->data, r->length);
++            portMemCopy(h, r->copyLen, r->data, r->copyLen);
+             st = _kgspRpcSendMessage(pGpu, pRpc, r->bHasSeq ? &seq : NULL);
+             r->seq = seq;
+             if (st != NV_OK)
+@@ -5736,16 +5757,16 @@
+                 NV_PRINTF(LEVEL_ERROR, "surface-hib: rpcrec: seq #%u fn=%u cmd/class=0x%x hClient=%x hObject=%x hParent=%x len=%u cont=%d: result 0x%x status 0x%x (first 0x%x 0x%x) req %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                           nSent, q->func, q->cmd, q->hClient, q->hObject, q->hParent, q->length, (int)q->bCont,
+                           result, status, q->result, q->status,
+-                          (q->length >= sizeof(*h) + 80) ? w[0] : 0, (q->length >= sizeof(*h) + 80) ? w[1] : 0,
+-                          (q->length >= sizeof(*h) + 80) ? w[2] : 0, (q->length >= sizeof(*h) + 80) ? w[3] : 0,
+-                          (q->length >= sizeof(*h) + 80) ? w[4] : 0, (q->length >= sizeof(*h) + 80) ? w[5] : 0,
+-                          (q->length >= sizeof(*h) + 80) ? w[6] : 0, (q->length >= sizeof(*h) + 80) ? w[7] : 0,
+-                          (q->length >= sizeof(*h) + 80) ? w[8] : 0, (q->length >= sizeof(*h) + 80) ? w[9] : 0,
+-                          (q->length >= sizeof(*h) + 80) ? w[10] : 0, (q->length >= sizeof(*h) + 80) ? w[11] : 0,
+-                          (q->length >= sizeof(*h) + 80) ? w[12] : 0, (q->length >= sizeof(*h) + 80) ? w[13] : 0,
+-                          (q->length >= sizeof(*h) + 80) ? w[14] : 0, (q->length >= sizeof(*h) + 80) ? w[15] : 0,
+-                          (q->length >= sizeof(*h) + 80) ? w[16] : 0, (q->length >= sizeof(*h) + 80) ? w[17] : 0,
+-                          (q->length >= sizeof(*h) + 80) ? w[18] : 0, (q->length >= sizeof(*h) + 80) ? w[19] : 0);
++                          (q->copyLen >= sizeof(*h) + 80) ? w[0] : 0, (q->copyLen >= sizeof(*h) + 80) ? w[1] : 0,
++                          (q->copyLen >= sizeof(*h) + 80) ? w[2] : 0, (q->copyLen >= sizeof(*h) + 80) ? w[3] : 0,
++                          (q->copyLen >= sizeof(*h) + 80) ? w[4] : 0, (q->copyLen >= sizeof(*h) + 80) ? w[5] : 0,
++                          (q->copyLen >= sizeof(*h) + 80) ? w[6] : 0, (q->copyLen >= sizeof(*h) + 80) ? w[7] : 0,
++                          (q->copyLen >= sizeof(*h) + 80) ? w[8] : 0, (q->copyLen >= sizeof(*h) + 80) ? w[9] : 0,
++                          (q->copyLen >= sizeof(*h) + 80) ? w[10] : 0, (q->copyLen >= sizeof(*h) + 80) ? w[11] : 0,
++                          (q->copyLen >= sizeof(*h) + 80) ? w[12] : 0, (q->copyLen >= sizeof(*h) + 80) ? w[13] : 0,
++                          (q->copyLen >= sizeof(*h) + 80) ? w[14] : 0, (q->copyLen >= sizeof(*h) + 80) ? w[15] : 0,
++                          (q->copyLen >= sizeof(*h) + 80) ? w[16] : 0, (q->copyLen >= sizeof(*h) + 80) ? w[17] : 0,
++                          (q->copyLen >= sizeof(*h) + 80) ? w[18] : 0, (q->copyLen >= sizeof(*h) + 80) ? w[19] : 0);
+             }
+             if ((result != q->result) || (status != q->status))
+             {

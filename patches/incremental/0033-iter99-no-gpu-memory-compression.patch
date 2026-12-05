@@ -1,0 +1,46 @@
+--- src/nvidia/src/kernel/gpu/mem_mgr/arch/maxwell/virt_mem_allocator_gm107.c.bak-iter99	2026-12-05 09:05:01.711451138 -0500
++++ src/nvidia/src/kernel/gpu/mem_mgr/arch/maxwell/virt_mem_allocator_gm107.c	2026-12-05 09:05:01.741510968 -0500
+@@ -2367,6 +2367,27 @@
+         mapIter.bReadPtes       = readPte;
+         mapIter.kindNoCompr     = kindNoCompression;
+         mapIter.bCompr          = memmgrIsKind_HAL(pMemoryManager, FB_IS_KIND_COMPRESSIBLE, pComprInfo->kind);
++        //
++        // surface-hib (iter99): the firmware zeroes the CBC (compression tag)
++        // backing store on a hibernate resume, so every compressed surface
++        // from before the hibernate reads back as garbage. With
++        // surface_hib_nocompr=1 all mappings get the uncompressed kind.
++        //
++        if (mapIter.bCompr)
++        {
++            extern int surface_hib_nocompr; /* nv.c */
++            extern unsigned long surface_hib_nocompr_count; /* nv.c */
++            if (surface_hib_nocompr)
++            {
++                mapIter.bCompr = NV_FALSE;
++                surface_hib_nocompr_count++;
++            }
++            else
++            {
++                extern unsigned long surface_hib_compr_count; /* nv.c */
++                surface_hib_compr_count++;
++            }
++        }
+         mapIter.bUpdatePhysAddr = !!(flags & DMA_UPDATE_VASPACE_FLAGS_UPDATE_PADDR);
+         mapIter.bUpdateCompr    = !!(flags & DMA_UPDATE_VASPACE_FLAGS_UPDATE_COMPR);
+         mapIter.fabricAddr      = fabricAddr;
+--- kernel-open/nvidia/nv.c.bak-iter99	2026-12-05 09:05:01.719451169 -0500
++++ kernel-open/nvidia/nv.c	2026-12-05 09:05:01.742185258 -0500
+@@ -121,6 +121,13 @@
+ int surface_hib_mode = 0;
+ module_param(surface_hib_mode, int, 0644);
+ MODULE_PARM_DESC(surface_hib_mode, "surface-hib: 0=vendor hibernate, 1=zero-FB hibernate as standby");
++int surface_hib_nocompr = 0;
++module_param(surface_hib_nocompr, int, 0444);
++MODULE_PARM_DESC(surface_hib_nocompr, "surface-hib: 1=map all GPU memory with the uncompressed kind (compression tags do not survive hibernate); load time only");
++unsigned long surface_hib_nocompr_count = 0;
++module_param(surface_hib_nocompr_count, ulong, 0444);
++unsigned long surface_hib_compr_count = 0;
++module_param(surface_hib_compr_count, ulong, 0444);
+ int surface_hib_fbsr = 1;
+ int surface_hib_fbsr_mb = 16;
+ module_param(surface_hib_fbsr_mb, int, 0644);

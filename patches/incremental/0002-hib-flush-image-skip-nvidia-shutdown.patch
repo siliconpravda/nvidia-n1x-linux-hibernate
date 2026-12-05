@@ -1,0 +1,68 @@
+--- kernel/power/swap.c.orig-hib3	2026-12-03 23:47:00.406571047 -0500
++++ kernel/power/swap.c	2026-12-03 23:47:00.415767442 -0500
+@@ -478,6 +478,15 @@
+ 		error = mark_swapfiles(handle, flags);
+ 		pr_cont("|\n");
+ 		flush_swap_writer(handle);
++		/*
++		 * The image and its signature were written with REQ_SYNC only.
++		 * On disks with a volatile write cache they are lost if the
++		 * power-off that follows hangs and the user cuts power.
++		 */
++		if (blkdev_issue_flush(file_bdev(hib_resume_bdev_file)))
++			pr_warn("PM: hibernation: image cache flush failed\n");
++		else
++			pr_info("PM: hibernation: image flushed to disk\n");
+ 	}
+ 
+ 	if (error)
+--- drivers/pci/pci-driver.c.orig-hib3	2026-12-03 23:47:00.408571029 -0500
++++ drivers/pci/pci-driver.c	2026-12-03 23:47:00.415869425 -0500
+@@ -538,11 +538,47 @@
+ 	pci_dev_put(pci_dev);
+ }
+ 
++/*
++ * hib_skip_shutdown=<drv1,drv2>: PCI drivers whose ->shutdown() is skipped on
++ * the power-off after a hibernation image was written (the image is already
++ * on disk; the nvidia driver hangs the SoC there with its GPU suspended).
++ */
++static char hib_skip_shutdown[128] = "nvidia";
++static int __init hib_skip_shutdown_setup(char *str)
++{
++	strscpy(hib_skip_shutdown, str, sizeof(hib_skip_shutdown));
++	return 1;
++}
++__setup("hib_skip_shutdown=", hib_skip_shutdown_setup);
++
++static bool pci_hib_skip_shutdown(struct pci_driver *drv)
++{
++	const char *p = hib_skip_shutdown;
++	size_t n = strlen(drv->name);
++
++	if (!system_entering_hibernation())
++		return false;
++	while (*p) {
++		if (!strncmp(p, drv->name, n) && (p[n] == ',' || p[n] == '\0'))
++			return true;
++		p = strchrnul(p, ',');
++		if (*p)
++			p++;
++	}
++	return false;
++}
++
+ static void pci_device_shutdown(struct device *dev)
+ {
+ 	struct pci_dev *pci_dev = to_pci_dev(dev);
+ 	struct pci_driver *drv = pci_dev->driver;
+ 
++	if (drv && pci_hib_skip_shutdown(drv)) {
++		pci_info(pci_dev, "hibernation power-off: skipping %s shutdown\n",
++			 drv->name);
++		return;
++	}
++
+ 	pm_runtime_resume(dev);
+ 
+ 	if (drv && drv->shutdown)

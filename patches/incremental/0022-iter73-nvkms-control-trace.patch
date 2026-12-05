@@ -1,0 +1,229 @@
+--- src/nvidia-modeset/src/nvkms-rmapi-dgpu.c.bak-iter73	2026-12-04 21:22:14.419829942 -0500
++++ src/nvidia-modeset/src/nvkms-rmapi-dgpu.c	2026-12-04 21:22:14.435451681 -0500
+@@ -78,6 +78,50 @@
+     return ops.params.allocMemory64.status;
+ }
+ 
++/* surface-hib iter73: trace of RM controls during/after nvKmsResume, to find
++ * which control loop eats 213 s + 120 s after a hibernate (hibsess70a/72a). */
++#include "nvkms-utils.h"
++static NvU64 shTraceUntil;
++static NvU64 shLastSummary;
++static NvU32 shLines;
++static struct {
++    NvU32 cmd, count, fail, lastStatus;
++    NvU64 usec;
++} shStat[64];
++
++void nvSurfaceHibTraceSummary(const char *tag)
++{
++    NvU32 i;
++    for (i = 0; i < 64 && shStat[i].cmd != 0; i++) {
++        nvEvoLog(EVO_LOG_WARN,
++                 "surface-hib: ctltrace[%s]: cmd 0x%08x count %d fail %d "
++                 "last 0x%x total %d ms", tag, shStat[i].cmd, shStat[i].count,
++                 shStat[i].fail, shStat[i].lastStatus,
++                 (NvU32)(shStat[i].usec / 1000));
++    }
++}
++
++void nvSurfaceHibTraceStep(const char *step)
++{
++    if (shTraceUntil != 0) {
++        nvEvoLog(EVO_LOG_WARN, "surface-hib: step %s", step);
++    }
++}
++
++void nvSurfaceHibTraceStart(NvU64 durUsec)
++{
++    if (durUsec == 0) {
++        shTraceUntil = 0;
++        return;
++    }
++    if (shTraceUntil == 0) {
++        nvkms_memset(shStat, 0, sizeof(shStat));
++        shLines = 0;
++    }
++    shLastSummary = nvkms_get_usec();
++    shTraceUntil = shLastSummary + durUsec;
++}
++
+ NvU32 nvRmApiControl(
+     NvU32 hClient,
+     NvU32 hObject,
+@@ -86,6 +130,8 @@
+     NvU32 paramsSize)
+ {
+     nvidia_kernel_rmapi_ops_t ops = { 0 };
++    NvU64 t0 = 0, t1;
++    NvU32 i;
+ 
+     ops.op = NV04_CONTROL;
+ 
+@@ -95,8 +141,45 @@
+     ops.params.control.params     = NV_PTR_TO_NvP64(pParams);
+     ops.params.control.paramsSize = paramsSize;
+ 
++    if (shTraceUntil != 0) {
++        t0 = nvkms_get_usec();
++    }
++
+     nvkms_call_rm(&ops);
+ 
++    if (shTraceUntil != 0) {
++        const NvU32 st = ops.params.control.status;
++        t1 = nvkms_get_usec();
++        for (i = 0; i < 63 && shStat[i].cmd != 0 && shStat[i].cmd != cmd; i++);
++        shStat[i].cmd = cmd;
++        shStat[i].count++;
++        shStat[i].usec += t1 - t0;
++        if (st != 0) {
++            shStat[i].fail++;
++            shStat[i].lastStatus = st;
++        }
++        if ((st != 0 || (t1 - t0) > 100000) && shLines < 300) {
++            const NvU32 *w = (const NvU32 *)pParams;
++            shLines++;
++            nvEvoLog(EVO_LOG_WARN,
++                     "surface-hib: ctl 0x%08x obj 0x%x status 0x%x %d ms "
++                     "p %08x %08x %08x %08x", cmd, hObject, st,
++                     (NvU32)((t1 - t0) / 1000),
++                     (w && paramsSize >= 4) ? w[0] : 0,
++                     (w && paramsSize >= 8) ? w[1] : 0,
++                     (w && paramsSize >= 12) ? w[2] : 0,
++                     (w && paramsSize >= 16) ? w[3] : 0);
++        }
++        if (t1 - shLastSummary > 10000000ULL) {
++            shLastSummary = t1;
++            nvSurfaceHibTraceSummary("10s");
++        }
++        if (t1 > shTraceUntil) {
++            nvSurfaceHibTraceSummary("end");
++            shTraceUntil = 0;
++        }
++    }
++
+     return ops.params.control.status;
+ }
+ 
+--- src/nvidia-modeset/include/nvkms-rmapi.h.bak-iter73	2026-12-04 21:22:14.420992659 -0500
++++ src/nvidia-modeset/include/nvkms-rmapi.h	2026-12-04 21:22:14.435522224 -0500
+@@ -47,6 +47,11 @@
+     void **ppAddress,
+     NvU64 *pLimit);
+ 
++/* surface-hib iter73 */
++void nvSurfaceHibTraceStart(NvU64 durUsec);
++void nvSurfaceHibTraceStep(const char *step);
++void nvSurfaceHibTraceSummary(const char *tag);
++
+ NvU32 nvRmApiControl(
+     NvU32 hClient,
+     NvU32 hObject,
+--- src/nvidia-modeset/src/nvkms-evo.c.bak-iter73	2026-12-04 21:22:14.422829935 -0500
++++ src/nvidia-modeset/src/nvkms-evo.c	2026-12-04 21:22:14.437313020 -0500
+@@ -5185,6 +5185,7 @@
+         pDevEvo->coreInitMethodsPending = TRUE;
+     }
+ 
++    nvSurfaceHibTraceStep("core channel set up, GetCapabilities");
+     bRet = pDevEvo->hal->GetCapabilities(pDevEvo);
+ 
+     if (!bRet) {
+@@ -5202,6 +5203,7 @@
+ 
+     nvAssert(pDevEvo->numWindows > 0);
+ 
++    nvSurfaceHibTraceStep("caps done, window channels");
+     if (!nvRMAllocateWindowChannels(pDevEvo)) {
+         nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
+                     "Failed to allocate display engine window channels");
+@@ -5224,12 +5226,14 @@
+         pDevEvo->hal->InitHwHeadMultiTileConfig(pDevEvo);
+     }
+ 
++    nvSurfaceHibTraceStep("window channels done, cursor");
+     // Allocate and map the cursor controls for all heads
+     bRet = nvAllocCursorEvo(pDevEvo);
+     if (!bRet) {
+         goto failed;
+     }
+ 
++    nvSurfaceHibTraceStep("cursor done, nvRmResumeDP");
+     // Resume the DisplayPort library's control of the device.
+     if (!nvRmResumeDP(pDevEvo)) {
+         nvEvoLogDev(
+@@ -5239,6 +5243,7 @@
+         goto failed;
+     }
+ 
++    nvSurfaceHibTraceStep("nvRmResumeDP done, InitApiHeadState");
+     if (!InitApiHeadState(pDevEvo)) {
+         nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
+                     "Failed to initialize the api heads.");
+@@ -5251,6 +5256,7 @@
+         nvRmRegisterRgInterruptCallback(pDispEvo);
+     }
+ 
++    nvSurfaceHibTraceStep("backlight/rg callbacks done");
+     InitRgSemaDma(pDevEvo);
+ 
+     // Allow GC6 if no heads are active.
+@@ -5513,6 +5519,7 @@
+         return FALSE;
+     }
+ 
++    nvSurfaceHibTraceStep("nvAllocCoreChannelEvo done");
+     nvUpdateGpuCpuTimeDiff(pDevEvo);
+ 
+     /*
+@@ -5545,6 +5552,7 @@
+         }
+     }
+ 
++    nvSurfaceHibTraceStep("SOR restore done");
+     AllocDIFRState(pDevEvo);
+ 
+     return TRUE;
+--- src/nvidia-modeset/src/nvkms.c.bak-iter73	2026-12-04 21:22:14.424206235 -0500
++++ src/nvidia-modeset/src/nvkms.c	2026-12-04 21:22:14.435978303 -0500
+@@ -7012,11 +7012,17 @@
+         NVDevEvoPtr pDevEvo, pDevEvo_tmp;
+         FOR_ALL_EVO_DEVS_SAFE(pDevEvo, pDevEvo_tmp) {
+             nvEvoLogDevDebug(pDevEvo, EVO_LOG_INFO, "Resuming");
++            nvSurfaceHibTraceStart(3600ULL * 1000000ULL); /* surface-hib iter73 */
++            nvSurfaceHibTraceStep("nvKmsResume begin");
+ 
+             if (nvResumeDevEvo(pDevEvo)) {
++                nvSurfaceHibTraceStep("nvResumeDevEvo ok");
+                 nvDPSetAllowMultiStreaming(pDevEvo, TRUE /* allowMST */);
++                nvSurfaceHibTraceStep("AllowMST done");
+                 EnableAndSetupVblankSyncObjectForAllOpens(pDevEvo);
++                nvSurfaceHibTraceStep("VblankSync done");
+                 AllocSurfaceCtxDmasForAllOpens(pDevEvo);
++                nvSurfaceHibTraceStep("SurfaceCtxDmas done");
+ 
+                 if (pDevEvo->modesetOwner == NULL) {
+                     // Hardware state was lost, so we need to force a console
+@@ -7025,6 +7031,9 @@
+                     RestoreConsole(pDevEvo);
+                 }
+             }
++            nvSurfaceHibTraceStep("nvKmsResume end");
++            nvSurfaceHibTraceSummary("resume");
++            nvSurfaceHibTraceStart(60ULL * 1000000ULL);
+         }
+     }
+ }
+--- src/nvidia-modeset/src/nvkms-dma.c.bak-iter73	2026-12-04 21:22:14.425829928 -0500
++++ src/nvidia-modeset/src/nvkms-dma.c	2026-12-04 21:22:14.437454988 -0500
+@@ -224,7 +224,8 @@
+         {
+             nvEvoLogDisp(pDispEvo, EVO_LOG_WARN,
+                          "Lost display notification (%d:0x%08x); "
+-                         "continuing.", sd, val);
++                         "continuing. (surface-hib: offset %d put 0x%x)",
++                         sd, val, offset, p->put_offset);
+             EvoWriteNotifier(pNotifier, done_value << done_base_bit);
+             return TRUE;
+         }

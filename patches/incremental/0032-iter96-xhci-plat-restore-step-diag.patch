@@ -1,0 +1,111 @@
+--- xhci-plat.c.bak-iter96	2026-12-05 02:22:40.386329901 -0500
++++ xhci-plat.c	2026-12-05 02:41:09.888079397 -0500
+@@ -677,6 +677,26 @@
+ 	return xhci_plat_suspend_common(dev, true);
+ }
+ 
++/*
++ * surface-hib iter96 (diagnostics): hibsess95b died in the restored kernel
++ * before any log reached the disk. With surface_hib_restore_delay_ms != 0 the
++ * .restore callbacks run one at a time, wait that long first (NVMe and the
++ * hibdbg logger are back by then) and log + sleep at every step, so the last
++ * marker on disk shows the step that kills the machine.
++ */
++static unsigned int surface_hib_restore_delay_ms;
++module_param(surface_hib_restore_delay_ms, uint, 0644);
++static DEFINE_MUTEX(surface_hib_restore_lock);
++static struct device *surface_hib_restore_dev;
++
++void surface_hib_xhci_step(struct device *dev, const char *what)
++{
++	if (!dev || READ_ONCE(surface_hib_restore_dev) != dev)
++		return;
++	dev_info(dev, "surface-hib: restore step: %s\n", what);
++	msleep(150);
++}
++
+ static int xhci_plat_resume_common(struct device *dev, bool power_lost, bool lps)
+ {
+ 	struct usb_hcd	*hcd = dev_get_drvdata(dev);
+@@ -696,6 +716,7 @@
+ 		}
+ 	}
+ 
++	surface_hib_xhci_step(dev, "clocks done, before low-power exit");
+ 	if (priv->is_mtk_v2 && !lps) {
+ 		dev_info(dev, "surface-hib: thaw without low-power exit\n");
+ 	} else if (priv->is_mtk_v2) {
+@@ -703,6 +724,7 @@
+ 		if (ret)
+ 			goto hc_inaccessible;
+ 	}
++	surface_hib_xhci_step(dev, "low-power exit done, before resume quirk");
+ 
+ 	/*
+ 	 * System PM clears its suspended bookkeeping before invoking this
+@@ -714,16 +736,19 @@
+ 	if (ret)
+ 		goto disable_clks;
+ 
++	surface_hib_xhci_step(dev, "before xhci_resume");
+ 	ret = xhci_resume(xhci, power_lost || priv->power_lost, false);
+ 	if (ret) {
+ 		if (priv->is_mtk_v2)
+ 			xhci_plat_hc_died(xhci, true);
+ 		goto disable_clks;
+ 	}
++	surface_hib_xhci_step(dev, "xhci_resume done");
+ 
+ 	ret = xhci_priv_post_resume_quirk(hcd);
+ 	if (ret)
+ 		goto disable_clks;
++	surface_hib_xhci_step(dev, "post-resume quirk done");
+ 
+ 	if (priv->is_mtk_v2) {
+ 		pm_runtime_set_active(dev);
+@@ -772,7 +797,23 @@
+ 	 * register setup again is harmless and covers a loader kernel that
+ 	 * runs the old module.
+ 	 */
+-	return xhci_plat_resume_common(dev, true, true);
++	unsigned int delay = READ_ONCE(surface_hib_restore_delay_ms);
++	int ret;
++
++	if (!delay)
++		return xhci_plat_resume_common(dev, true, true);
++
++	mutex_lock(&surface_hib_restore_lock);
++	dev_info(dev, "surface-hib: restore diag: waiting %u ms\n", delay);
++	msleep(delay);
++	WRITE_ONCE(surface_hib_restore_dev, dev);
++	surface_hib_xhci_step(dev, "start");
++	ret = xhci_plat_resume_common(dev, true, true);
++	dev_info(dev, "surface-hib: restore diag: done ret=%d\n", ret);
++	msleep(150);
++	WRITE_ONCE(surface_hib_restore_dev, NULL);
++	mutex_unlock(&surface_hib_restore_lock);
++	return ret;
+ }
+ 
+ static int __maybe_unused xhci_plat_runtime_suspend(struct device *dev)
+--- xhci-mtk-v2.c.bak-iter96	2026-12-05 02:20:30.091330953 -0500
++++ xhci-mtk-v2.c	2026-12-05 02:41:09.888174563 -0500
+@@ -810,13 +810,17 @@
+ 
+ 	dev_dbg(priv->dev, " %s\n", __func__);
+ 
++	surface_hib_xhci_step(priv->dev, "exit_lps: before pwrap D0");
+ 	ret = mtk_pwrap_dev_resume(priv->pwrap_cfg, 0);
+ 	if (ret) {
+ 		dev_err(priv->dev, "pwrap resume failed (%d)\n", ret);
+ 		return ret;
+ 	}
++	surface_hib_xhci_step(priv->dev, "exit_lps: pwrap D0 done, before restore_local");
+ 
+-	return xhci_mtk_restore_local(priv);
++	ret = xhci_mtk_restore_local(priv);
++	surface_hib_xhci_step(priv->dev, "exit_lps: restore_local done");
++	return ret;
+ }
+ 
+ int xhci_mtk_enter_lps(struct xhci_hcd *xhci)

@@ -1,0 +1,118 @@
+--- a/src/nvidia/src/kernel/gpu/mem_mgr/mem_mgr_pwr_mgmt.c	2026-12-04 21:31:48.100638944 -0500
++++ b/src/nvidia/src/kernel/gpu/mem_mgr/mem_mgr_pwr_mgmt.c	2026-12-04 21:31:48.109235670 -0500
+@@ -188,39 +188,46 @@
+         {
+             KernelGsp *pKernelGsp = GPU_GET_KERNEL_GSP(pGpu);
+ 
+-            if ((pKernelGsp != NULL) && (pKernelGsp->pSRMetaDescriptor != NULL))
++            //
++            // iter74: query the carveouts in every hibernate mode. Before, this was inside the
++            // SR-meta block, so surface_hib_mode=1 (no SR meta) never saved the display carveout.
++            //
+             {
+-                NV_STATUS srStatus;
+-                NV2080_CTRL_FB_GET_CARVEOUT_REGION_INFO_PARAMS coParams;
+-                NvU32 coIdx;
++            NV2080_CTRL_FB_GET_CARVEOUT_REGION_INFO_PARAMS coParams;
++            NvU32 coIdx;
+ 
+-                //
+-                // The display carveouts GSP-RM knows about (0=DISPLAY_FRM, 1=DISPLAY_FRM_RESERVED,
+-                // 2=UEFI). They are outside System RAM, so the OS layer saves/restores them
+-                // around a hibernate itself (nv.c, surface_hib_carve).
+-                //
+-                surface_hib_co_count = 0;
+-                portMemSet(&coParams, 0, sizeof(coParams));
+-                if (memmgrGetCarveoutRegionInfo(pGpu, pMemoryManager, &coParams) == NV_OK)
+-                {
+-                    for (coIdx = 0; (coIdx < coParams.numCarveoutRegions) &&
+-                                    (coIdx < NV2080_CTRL_FB_GET_CARVEOUT_REGION_INFO_MAX_ENTRIES) &&
+-                                    (coIdx < 8); coIdx++)
+-                    {
+-                        NV_PRINTF(LEVEL_ERROR, "surface-hib: carveout[%u] type=%u base=0x%llx size=0x%llx\n",
+-                                  coIdx, (NvU32)coParams.carveoutRegion[coIdx].carveoutType,
+-                                  coParams.carveoutRegion[coIdx].base,
+-                                  coParams.carveoutRegion[coIdx].size);
+-                        surface_hib_co_base[coIdx] = coParams.carveoutRegion[coIdx].base;
+-                        surface_hib_co_size[coIdx] = coParams.carveoutRegion[coIdx].size;
+-                        surface_hib_co_type[coIdx] = (NvU32)coParams.carveoutRegion[coIdx].carveoutType;
+-                        surface_hib_co_count = coIdx + 1;
+-                    }
+-                }
+-                else
++            //
++            // The display carveouts GSP-RM knows about (0=DISPLAY_FRM, 1=DISPLAY_FRM_RESERVED,
++            // 2=UEFI). They are outside System RAM, so the OS layer saves/restores them
++            // around a hibernate itself (nv.c, surface_hib_carve).
++            //
++            surface_hib_co_count = 0;
++            portMemSet(&coParams, 0, sizeof(coParams));
++            if (memmgrGetCarveoutRegionInfo(pGpu, pMemoryManager, &coParams) == NV_OK)
++            {
++                for (coIdx = 0; (coIdx < coParams.numCarveoutRegions) &&
++                                (coIdx < NV2080_CTRL_FB_GET_CARVEOUT_REGION_INFO_MAX_ENTRIES) &&
++                                (coIdx < 8); coIdx++)
+                 {
+-                    NV_PRINTF(LEVEL_ERROR, "surface-hib: carveout region query failed\n");
++                    NV_PRINTF(LEVEL_ERROR, "surface-hib: carveout[%u] type=%u base=0x%llx size=0x%llx\n",
++                              coIdx, (NvU32)coParams.carveoutRegion[coIdx].carveoutType,
++                              coParams.carveoutRegion[coIdx].base,
++                              coParams.carveoutRegion[coIdx].size);
++                    surface_hib_co_base[coIdx] = coParams.carveoutRegion[coIdx].base;
++                    surface_hib_co_size[coIdx] = coParams.carveoutRegion[coIdx].size;
++                    surface_hib_co_type[coIdx] = (NvU32)coParams.carveoutRegion[coIdx].carveoutType;
++                    surface_hib_co_count = coIdx + 1;
+                 }
++            }
++            else
++            {
++                NV_PRINTF(LEVEL_ERROR, "surface-hib: carveout region query failed\n");
++            }
++            }
++
++            if ((pKernelGsp != NULL) && (pKernelGsp->pSRMetaDescriptor != NULL))
++            {
++                NV_STATUS srStatus;
+ 
+                 srStatus = _surfaceHibFbsrInit(pGpu, pMemoryManager);
+ 
+--- a/kernel-open/nvidia/nv.c	2026-12-04 21:32:00.206985174 -0500
++++ b/kernel-open/nvidia/nv.c	2026-12-04 21:32:00.220179308 -0500
+@@ -5564,7 +5564,7 @@
+     return 0;
+ }
+ 
+-static void surface_hib_carve_restore(void)
++static void surface_hib_carve_restore_keep(void)
+ {
+     if (!shc_have_data)
+         return;
+@@ -5572,6 +5572,11 @@
+     shc_run(SHC_OP_RESTORE, "restore");
+     if (surface_hib_carve_verify)
+         shc_run(SHC_OP_VERIFY, "verify-after-restore");
++}
++
++static void surface_hib_carve_restore(void)
++{
++    surface_hib_carve_restore_keep();
+     surface_hib_carve_free();
+ }
+ 
+@@ -5701,8 +5706,15 @@
+     if (surface_hib_flr)
+         surface_hib_do_flr(to_pci_dev(dev), "restore");
+     /* no-op unless nv_pmops_freeze saved the carveout (also covers an aborted hibernate) */
+-    surface_hib_carve_restore();
++    surface_hib_carve_restore_keep();
+     status = nvidia_resume(dev, NV_PM_ACTION_RESUME);
++    /* iter74: did the RM resume (cold GSP-RM init + replay) change what was just written back? */
++    if (shc_have_data)
++    {
++        if (surface_hib_carve_verify)
++            shc_run(SHC_OP_VERIFY, "verify-after-rm-resume");
++        surface_hib_carve_free();
++    }
+     surface_hib_frozen = 0;
+     return (status == NV_OK) ? 0 : -EIO;
+ }

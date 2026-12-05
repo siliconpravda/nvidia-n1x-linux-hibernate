@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Hibernate
+Comment=Save the session to disk and power-cycle (Surface Laptop Ultra hibernate)
+Exec=systemctl hibernate
+Icon=system-suspend-hibernate
+Terminal=false
+Categories=System;
+Keywords=hibernate;sleep;suspend;power;

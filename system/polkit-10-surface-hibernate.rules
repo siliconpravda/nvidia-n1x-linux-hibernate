@@ -1,0 +1,11 @@
+// Surface Laptop Ultra: hibernate works with /usr/local/sbin/surface-hibernate (iteration 97, 2026-12-05).
+// Ubuntu's com.ubuntu.desktop.rules answers NO for these; this file sorts first. Delete it to hide hibernate again.
+polkit.addRule(function(action, subject) {
+    if ((action.id == "org.freedesktop.login1.hibernate" ||
+         action.id == "org.freedesktop.login1.hibernate-multiple-sessions" ||
+         action.id == "org.freedesktop.login1.handle-hibernate-key" ||
+         action.id == "org.freedesktop.upower.hibernate") &&
+        subject.local && subject.active && subject.isInGroup("sudo")) {
+        return polkit.Result.YES;
+    }
+});

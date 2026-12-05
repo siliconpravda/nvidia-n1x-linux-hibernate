@@ -1,0 +1,437 @@
+--- a/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
++++ b/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
+@@ -521,6 +521,271 @@
+     return bSync ? _kgspRpcRecvPoll(pGpu, pRpc, func, sequence) : NV_OK;
+ }
+ 
++/*
++ * surface-hib (iter55): RPC record / replay.
++ * A hibernate on a zero-FB chip loses all GSP-RM state (hibsess54a: a fresh
++ * GSP-RM accepts GSP_INIT but has none of the kernel RM's objects). Keep a
++ * copy of every RM RPC sent since GSP_INIT (minus the ones for objects that
++ * were freed since) and send them again to the fresh GSP-RM at resume.
++ * All of this runs under the GPU lock (kgspSendRpc asserts it).
++ */
++extern int surface_hib_rpcrec; /* nv.c: 0 off, 1 record + replay, 2 record only */
++
++typedef struct SURFACE_HIB_REC
++{
++    struct SURFACE_HIB_REC *pNext;
++    struct SURFACE_HIB_REC *pPrev;
++    NvU32 func;
++    NvU32 hClient;
++    NvU32 hObject;
++    NvU32 hParent;
++    NvU32 cmd;
++    NvU32 seq;
++    NvU32 result;
++    NvU32 status;
++    NvU8  bTagged;
++    NvU8  bAllocLike;
++    NvU8  bCont;
++    NvU8  bHasSeq;
++    NvU8  bWaited;
++    NvU32 length;
++    NvU8  data[];
++} SURFACE_HIB_REC;
++
++#define SURFACE_HIB_REC_MAX_BYTES (192ULL * 1024 * 1024)
++#define SURFACE_HIB_SET_MAX       2048
++
++static SURFACE_HIB_REC *s_shRecHead;
++static SURFACE_HIB_REC *s_shRecTail;
++static NvU64  s_shRecBytes;
++static NvU32  s_shRecLive;
++static NvU64  s_shRecTotal;
++static NvU64  s_shRecPruned;
++static NvU64  s_shRecDeduped;
++static NvU64  s_shRecFrees;
++static NvBool s_shRecBroken;
++static NvBool s_shRecReplaying;
++static NvBool s_shLastRecorded;
++static NvU32  s_shSet[SURFACE_HIB_SET_MAX];
++
++static void _surfaceHibRecUnlink(SURFACE_HIB_REC *r)
++{
++    if (r->pPrev) r->pPrev->pNext = r->pNext; else s_shRecHead = r->pNext;
++    if (r->pNext) r->pNext->pPrev = r->pPrev; else s_shRecTail = r->pPrev;
++    s_shRecBytes -= r->length;
++    s_shRecLive--;
++    s_shRecPruned++;
++    portMemFree(r);
++}
++
++static NvBool _surfaceHibInSet(NvU32 n, NvU32 h)
++{
++    NvU32 i;
++    for (i = 0; i < n; i++)
++        if (s_shSet[i] == h) return NV_TRUE;
++    return NV_FALSE;
++}
++
++static void _surfaceHibRecPrune(NvU32 hClient, NvU32 hObject)
++{
++    SURFACE_HIB_REC *r, *n;
++    NvU32 cnt = 0;
++
++    s_shRecFrees++;
++    if ((hObject != 0) && (hObject != hClient))
++    {
++        s_shSet[cnt++] = hObject;
++        for (r = s_shRecHead; r != NULL; r = r->pNext)
++        {
++            if (r->bTagged && r->bAllocLike && !r->bCont && (r->hClient == hClient) &&
++                _surfaceHibInSet(cnt, r->hParent) && !_surfaceHibInSet(cnt, r->hObject))
++            {
++                if (cnt < SURFACE_HIB_SET_MAX)
++                    s_shSet[cnt++] = r->hObject;
++            }
++        }
++    }
++    for (r = s_shRecHead; r != NULL; r = n)
++    {
++        n = r->pNext;
++        if (!r->bTagged || (r->hClient != hClient))
++            continue;
++        if ((cnt == 0) || _surfaceHibInSet(cnt, r->hObject))
++            _surfaceHibRecUnlink(r);
++    }
++}
++
++static void _surfaceHibRecord(OBJGPU *pGpu, OBJRPC *pRpc, NvBool bHasSeq)
++{
++    rpc_message_header_v *h = rpcGetVgpuMessageHeader(pRpc);
++    SURFACE_HIB_REC *r;
++    SURFACE_HIB_REC t;
++    NvBool bWasRecorded = s_shLastRecorded;
++
++    s_shLastRecorded = NV_FALSE;
++    if ((surface_hib_rpcrec == 0) || s_shRecReplaying || s_shRecBroken)
++        return;
++    if ((pGpu->pGpuArch == NULL) || !pGpu->pGpuArch->bGpuArchIsZeroFb)
++        return;
++    if ((h->length < sizeof(*h)) || (h->length > pRpc->maxRpcSize))
++        return;
++
++    s_shRecTotal++;
++    portMemSet(&t, 0, sizeof(t));
++    t.func = h->function;
++    switch (h->function)
++    {
++        case NV_VGPU_MSG_FUNCTION_GSP_RM_ALLOC:
++        {
++            rpc_gsp_rm_alloc_v03_00 *a = (rpc_gsp_rm_alloc_v03_00 *)h->rpc_message_data;
++            t.bTagged = 1; t.bAllocLike = 1;
++            t.hClient = a->hClient; t.hObject = a->hObject; t.hParent = a->hParent; t.cmd = a->hClass;
++            break;
++        }
++        case NV_VGPU_MSG_FUNCTION_GSP_RM_CONTROL:
++        {
++            rpc_gsp_rm_control_v03_00 *c = (rpc_gsp_rm_control_v03_00 *)h->rpc_message_data;
++            t.bTagged = 1;
++            t.hClient = c->hClient; t.hObject = c->hObject; t.cmd = c->cmd;
++            break;
++        }
++        case NV_VGPU_MSG_FUNCTION_ALLOC_MEMORY:
++        {
++            rpc_alloc_memory_v13_01 *m = (rpc_alloc_memory_v13_01 *)h->rpc_message_data;
++            t.bTagged = 1; t.bAllocLike = 1;
++            t.hClient = m->hClient; t.hObject = m->hMemory; t.hParent = m->hDevice; t.cmd = m->hClass;
++            break;
++        }
++        case NV_VGPU_MSG_FUNCTION_DUP_OBJECT:
++        {
++            rpc_dup_object_v03_00 *d = (rpc_dup_object_v03_00 *)h->rpc_message_data;
++            t.bTagged = 1; t.bAllocLike = 1;
++            t.hClient = d->params.hClient; t.hObject = d->params.hObject; t.hParent = d->params.hParent;
++            break;
++        }
++        case NV_VGPU_MSG_FUNCTION_FREE:
++        {
++            rpc_free_v03_00 *f = (rpc_free_v03_00 *)h->rpc_message_data;
++            _surfaceHibRecPrune(f->params.hRoot, f->params.hObjectOld);
++            return;
++        }
++        case NV_VGPU_MSG_FUNCTION_CONTINUATION_RECORD:
++        {
++            if (!bWasRecorded || (s_shRecTail == NULL))
++                return;
++            t.bCont = 1;
++            t.bTagged = s_shRecTail->bTagged; t.bAllocLike = s_shRecTail->bAllocLike;
++            t.hClient = s_shRecTail->hClient; t.hObject = s_shRecTail->hObject;
++            t.hParent = s_shRecTail->hParent; t.cmd = s_shRecTail->cmd;
++            break;
++        }
++        case NV_VGPU_MSG_FUNCTION_LOG:
++            return;
++        default:
++            break;
++    }
++
++    // Same control as the record just before it (a polling loop): keep one.
++    if ((h->function == NV_VGPU_MSG_FUNCTION_GSP_RM_CONTROL) && (s_shRecTail != NULL) &&
++        (h->length < pRpc->maxRpcSize) && !s_shRecTail->bCont &&
++        (s_shRecTail->func == t.func) && (s_shRecTail->hClient == t.hClient) &&
++        (s_shRecTail->hObject == t.hObject) && (s_shRecTail->cmd == t.cmd) &&
++        (s_shRecTail->length == h->length) &&
++        (portMemCmp(s_shRecTail->data + sizeof(*h), (NvU8 *)h + sizeof(*h), h->length - sizeof(*h)) == 0))
++    {
++        s_shRecDeduped++;
++        return;
++    }
++
++    if (s_shRecBytes + h->length > SURFACE_HIB_REC_MAX_BYTES)
++    {
++        s_shRecBroken = NV_TRUE;
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: rpcrec: over %llu bytes, recording stopped (no replay)\n",
++                  (NvU64)SURFACE_HIB_REC_MAX_BYTES);
++        return;
++    }
++    r = portMemAllocNonPaged(sizeof(*r) + h->length);
++    if (r == NULL)
++    {
++        s_shRecBroken = NV_TRUE;
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: rpcrec: out of memory, recording stopped (no replay)\n");
++        return;
++    }
++    *r = t;
++    r->bHasSeq = bHasSeq;
++    r->seq = h->sequence;
++    r->length = h->length;
++    portMemCopy(r->data, h->length, h, h->length);
++    r->pNext = NULL;
++    r->pPrev = s_shRecTail;
++    if (s_shRecTail) s_shRecTail->pNext = r; else s_shRecHead = r;
++    s_shRecTail = r;
++    s_shRecBytes += r->length;
++    s_shRecLive++;
++    s_shLastRecorded = NV_TRUE;
++}
++
++static void _surfaceHibRecordResult(OBJRPC *pRpc, NvU32 expectedSequence, NV_STATUS pollStatus)
++{
++    rpc_message_header_v *h = rpcGetVgpuMessageHeader(pRpc);
++    SURFACE_HIB_REC *r;
++    NvU32 i;
++
++    if (s_shRecReplaying)
++        return;
++    for (r = s_shRecTail, i = 0; (r != NULL) && (i < 64); r = r->pPrev, i++)
++    {
++        if (r->bHasSeq && (r->seq == expectedSequence))
++        {
++            r->bWaited = 1;
++            r->result = (pollStatus == NV_OK) ? h->rpc_result : 0xffff0000 | (pollStatus & 0xffff);
++            r->status = 0;
++            if (pollStatus == NV_OK)
++            {
++                if (r->func == NV_VGPU_MSG_FUNCTION_GSP_RM_ALLOC)
++                    r->status = ((rpc_gsp_rm_alloc_v03_00 *)h->rpc_message_data)->status;
++                else if (r->func == NV_VGPU_MSG_FUNCTION_GSP_RM_CONTROL)
++                    r->status = ((rpc_gsp_rm_control_v03_00 *)h->rpc_message_data)->status;
++            }
++            return;
++        }
++    }
++}
++
++void kgspSurfaceHibRecStats(OBJGPU *pGpu, const char *tag)
++{
++    struct { NvU32 func; NvU32 cmd; NvU32 n; NvU64 bytes; } top[48];
++    SURFACE_HIB_REC *r;
++    NvU32 nTop = 0, i, k;
++
++    NV_PRINTF(LEVEL_ERROR, "surface-hib: rpcrec[%s]: sent=%llu live=%u bytes=%llu pruned=%llu deduped=%llu frees=%llu broken=%d mode=%d hInternal=%x/%x/%x\n",
++              tag, s_shRecTotal, s_shRecLive, s_shRecBytes, s_shRecPruned, s_shRecDeduped, s_shRecFrees,
++              (int)s_shRecBroken, surface_hib_rpcrec,
++              pGpu->hInternalClient, pGpu->hInternalDevice, pGpu->hInternalSubdevice);
++    for (r = s_shRecHead; r != NULL; r = r->pNext)
++    {
++        for (i = 0; i < nTop; i++)
++            if ((top[i].func == r->func) && (top[i].cmd == r->cmd)) break;
++        if (i == nTop)
++        {
++            if (nTop == 48) continue;
++            top[i].func = r->func; top[i].cmd = r->cmd; top[i].n = 0; top[i].bytes = 0;
++            nTop++;
++        }
++        top[i].n++; top[i].bytes += r->length;
++    }
++    for (k = 0; k < 16; k++)
++    {
++        NvU32 best = 0xffffffff;
++        for (i = 0; i < nTop; i++)
++            if ((top[i].n != 0) && ((best == 0xffffffff) || (top[i].n > top[best].n))) best = i;
++        if (best == 0xffffffff) break;
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: rpcrec[%s]: top fn=%u cmd/class=0x%x count=%u bytes=%llu\n",
++                  tag, top[best].func, top[best].cmd, top[best].n, top[best].bytes);
++        top[best].n = 0;
++    }
++}
++
+ static NV_STATUS
+ _kgspRpcSendMessage
+ (
+@@ -536,6 +801,8 @@
+     else
+         vgpuHeader->sequence = 0;
+ 
++    _surfaceHibRecord(pGpu, pRpc, pSequence != NULL);
++
+     return kgspSendRpc(pGpu, GPU_GET_KERNEL_GSP(pGpu), NVDM_TYPE_RM_RPC, vgpuHeader->length, NV_FALSE);
+ }
+ 
+@@ -3262,7 +3529,9 @@
+     NvU32   expectedSequence
+ )
+ {
+-    return kgspRecvPoll_IMPL(pGpu, GPU_GET_KERNEL_GSP(pGpu), expectedFunc, expectedSequence, NULL, NULL);
++    NV_STATUS shStatus = kgspRecvPoll_IMPL(pGpu, GPU_GET_KERNEL_GSP(pGpu), expectedFunc, expectedSequence, NULL, NULL);
++    _surfaceHibRecordResult(pRpc, expectedSequence, shStatus);
++    return shStatus;
+ }
+ 
+ /*!
+@@ -5338,6 +5607,103 @@
+     pKernelGsp->pRegTable = NULL;
+ }
+ 
++/*
++ * surface-hib (iter55): send the recorded RM RPCs to the fresh GSP-RM
++ * (called right after a successful cold GSP_INIT at hibernate resume).
++ */
++NV_STATUS
++kgspSurfaceHibReplay(OBJGPU *pGpu, KernelGsp *pKernelGsp)
++{
++    OBJRPC *pRpc = pKernelGsp->pRpc;
++    rpc_message_header_v *h = rpcGetVgpuMessageHeader(pRpc);
++    SURFACE_HIB_REC *rec, *r, *q;
++    NvU32 nSent = 0, nWaited = 0, nPollFail = 0, nMismatch = 0, nSame = 0, nPrinted = 0;
++    NV_STATUS st = NV_OK;
++    NvU64 t0, t1;
++
++    kgspSurfaceHibRecStats(pGpu, "replay");
++    if (surface_hib_rpcrec != 1)
++    {
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: rpcrec: replay off (mode %d)\n", surface_hib_rpcrec);
++        return NV_OK;
++    }
++    if (s_shRecBroken)
++    {
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: rpcrec: record incomplete, no replay\n");
++        return NV_ERR_INVALID_STATE;
++    }
++
++    osGetPerformanceCounter(&t0);
++    s_shRecReplaying = NV_TRUE;
++    for (rec = s_shRecHead; rec != NULL; rec = r)
++    {
++        r = rec;
++        do
++        {
++            NvU32 seq = 0;
++            portMemCopy(h, r->length, r->data, r->length);
++            st = _kgspRpcSendMessage(pGpu, pRpc, r->bHasSeq ? &seq : NULL);
++            r->seq = seq;
++            if (st != NV_OK)
++            {
++                NV_PRINTF(LEVEL_ERROR, "surface-hib: rpcrec: replay send failed 0x%x at #%u fn=%u cmd=0x%x\n",
++                          st, nSent, r->func, r->cmd);
++                goto done;
++            }
++            nSent++;
++            r = r->pNext;
++        } while ((r != NULL) && r->bCont);
++
++        for (q = rec; q != r; q = q->pNext)
++        {
++            NvU32 result, status = 0;
++            if (!q->bWaited)
++                continue;
++            threadStateResetTimeout(pGpu);
++            st = _kgspRpcRecvPoll(pGpu, pRpc, q->func, q->seq);
++            nWaited++;
++            if (st != NV_OK)
++            {
++                nPollFail++;
++                NV_PRINTF(LEVEL_ERROR, "surface-hib: rpcrec: replay poll failed 0x%x at #%u fn=%u cmd=0x%x hClient=%x hObject=%x\n",
++                          st, nSent, q->func, q->cmd, q->hClient, q->hObject);
++                if (nPollFail >= 3)
++                    goto done;
++                continue;
++            }
++            result = h->rpc_result;
++            if (q->func == NV_VGPU_MSG_FUNCTION_GSP_RM_ALLOC)
++                status = ((rpc_gsp_rm_alloc_v03_00 *)h->rpc_message_data)->status;
++            else if (q->func == NV_VGPU_MSG_FUNCTION_GSP_RM_CONTROL)
++                status = ((rpc_gsp_rm_control_v03_00 *)h->rpc_message_data)->status;
++            if ((result != q->result) || (status != q->status))
++            {
++                nMismatch++;
++                if (nPrinted < 80)
++                {
++                    nPrinted++;
++                    NV_PRINTF(LEVEL_ERROR, "surface-hib: rpcrec: replay #%u fn=%u cmd/class=0x%x hClient=%x hObject=%x hParent=%x: result 0x%x status 0x%x (first boot: 0x%x 0x%x)\n",
++                              nSent, q->func, q->cmd, q->hClient, q->hObject, q->hParent,
++                              result, status, q->result, q->status);
++                }
++            }
++            else
++            {
++                nSame++;
++            }
++        }
++    }
++    st = NV_OK;
++
++done:
++    s_shRecReplaying = NV_FALSE;
++    osGetPerformanceCounter(&t1);
++    NV_PRINTF(LEVEL_ERROR, "surface-hib: rpcrec: replay done status=0x%x sent=%u waited=%u same=%u mismatch=%u pollfail=%u in %llu ms, hInternal=%x/%x/%x\n",
++              st, nSent, nWaited, nSame, nMismatch, nPollFail, (t1 - t0) / 1000000ULL,
++              pGpu->hInternalClient, pGpu->hInternalDevice, pGpu->hInternalSubdevice);
++    return st;
++}
++
+ /*!
+  * Send init RPCs necessary for GSP-RM early boot before OBJGPU is created.
+  * GSP-RM will keep polling until these messages are sent.
+@@ -5932,6 +6298,7 @@
+         suspendReq.flags |= GMCAPI_GSP_SUSPEND_FLAGS_HIBERNATE;
+ 
+     NV_PRINTF(LEVEL_NOTICE, "unloading GSP-RM (suspend flags 0x%llx)\n", suspendReq.flags);
++    kgspSurfaceHibRecStats(pGpu, "unload");
+ 
+     // fire-and-forget RPC, control returns immediately
+     rpcStatus = gmcapiCommand(pGpu, GMCAPI_CMD_GSP_SUSPEND,
+--- a/src/nvidia/src/kernel/gpu/gsp/arch/hopper/kernel_gsp_gh100.c
++++ b/src/nvidia/src/kernel/gpu/gsp/arch/hopper/kernel_gsp_gh100.c
+@@ -931,6 +931,7 @@
+  *         Appropriate NV_ERR_xxx value otherwise.
+  */
+ extern int surface_hib_bootmode; /* nv.c */
++NV_STATUS kgspSurfaceHibReplay(OBJGPU *pGpu, KernelGsp *pKernelGsp); /* kernel_gsp.c */
+ int surface_hib_cold_normal = 0; /* set by gpu_suspend.c around the resume bootstrap (bootmode=4) */
+ NV_STATUS GspMsgQueueSurfaceHibReinit(OBJGPU *pGpu, MESSAGE_QUEUE_INFO *pMQI);
+ NV_STATUS kgspSurfaceHibPrepareInit(OBJGPU *pGpu, KernelGsp *pKernelGsp);
+@@ -1152,6 +1153,8 @@
+         kgspSurfaceHibFreeInit(pGpu, pKernelGsp);
+         NV_PRINTF(LEVEL_ERROR, "surface-hib: cold-init: GSP_INIT status=0x%x\n", chStatus);
+         NV_ASSERT_OK_OR_RETURN(chStatus);
++        chStatus = kgspSurfaceHibReplay(pGpu, pKernelGsp);
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: cold-init: RPC replay status=0x%x\n", chStatus);
+     }
+     else
+     {
+--- a/kernel-open/nvidia/nv.c
++++ b/kernel-open/nvidia/nv.c
+@@ -5615,6 +5615,9 @@
+  * WPR carveout; live test only: a real power-off loses the WPR), 2 = SR_RESUME, and if that fails
+  * retry once as SR_WITH_WPR_IN_SYSMEM (keeps a failed live test from killing the GPU).
+  */
++int surface_hib_rpcrec = 1;
++module_param(surface_hib_rpcrec, int, 0644);
++MODULE_PARM_DESC(surface_hib_rpcrec, "surface-hib: RM RPC recorder: 0=off, 1=record and replay into the fresh GSP-RM at hibernate resume (bootmode=4), 2=record only");
+ int surface_hib_bootmode = 0;
+ module_param(surface_hib_bootmode, int, 0644);
+ MODULE_PARM_DESC(surface_hib_bootmode, "surface-hib: GSP boot mode on hibernate resume: 0=SR_RESUME (vendor), 1=WPR-in-sysmem, 2=SR_RESUME then WPR-in-sysmem fallback, 4=boot GSP as NORMAL with normal args then GSP_INIT (cold-normal), 3=after a non-NORMAL boot send GSP_INIT (cold GSP-RM) instead of waiting for RESUME_DONE");

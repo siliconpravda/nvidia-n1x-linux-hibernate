@@ -1,0 +1,77 @@
+--- drivers/irqchip/irq-gic-v3-its.c.bak-hib6	2026-12-04 18:03:51.602064330 -0500
++++ drivers/irqchip/irq-gic-v3-its.c	2026-12-04 18:13:23.513687390 -0500
+@@ -3242,6 +3242,66 @@
+ 		(unsigned long long)gicr_read_pendbaser(rbase + GICR_PENDBASER));
+ }
+ 
++/*
++ * surface-hib (hib7): GICR_PROPBASER is common to all redistributors here:
++ * a write is ignored while ANY redistributor still has EnableLPIs set
++ * (hibsess49a: PROPBASER kept the loader's value on all 20 CPUs, PENDBASER
++ * changed). So before the boot CPU reprograms its tables, clear EnableLPIs
++ * on every redistributor (the other CPUs are off at this point; each one
++ * reprograms and re-enables itself when it comes back online).
++ */
++static void its_hib_disable_all_rdists(void)
++{
++	void __iomem *rbase = gic_data_rdist_rd_base();
++	struct page *pend_page = gic_data_rdist()->pend_page;
++	u64 prop, pend;
++	u32 ctlr;
++	int cpu, n, done = 0, stuck = 0;
++
++	if (!its_hib_remap || !pend_page ||
++	    (gic_data_rdist()->flags & RD_LOCAL_PENDTABLE_PREALLOCATED) ||
++	    (gic_rdists->flags & RDIST_FLAGS_RD_TABLES_PREALLOCATED))
++		return;
++
++	ctlr = readl_relaxed(rbase + GICR_CTLR);
++	prop = gicr_read_propbaser(rbase + GICR_PROPBASER);
++	pend = gicr_read_pendbaser(rbase + GICR_PENDBASER);
++	if ((ctlr & GICR_CTLR_ENABLE_LPIS) &&
++	    (prop & GENMASK_ULL(51, 12)) == gic_rdists->prop_table_pa &&
++	    (pend & GENMASK_ULL(51, 16)) == page_to_phys(pend_page))
++		return;
++
++	for_each_possible_cpu(cpu) {
++		void __iomem *rb = gic_data_rdist_cpu(cpu)->rd_base;
++
++		if (!rb || cpu == smp_processor_id())
++			continue;
++		ctlr = readl_relaxed(rb + GICR_CTLR);
++		if (!(ctlr & GICR_CTLR_ENABLE_LPIS))
++			continue;
++		writel_relaxed(ctlr & ~GICR_CTLR_ENABLE_LPIS, rb + GICR_CTLR);
++		for (n = 0; n < 100000; n++) {
++			if (!(readl_relaxed(rb + GICR_CTLR) &
++			      (GICR_CTLR_RWP | GICR_CTLR_ENABLE_LPIS)))
++				break;
++			udelay(1);
++		}
++		if (readl_relaxed(rb + GICR_CTLR) &
++		    (GICR_CTLR_RWP | GICR_CTLR_ENABLE_LPIS)) {
++			stuck++;
++			pr_err("GICv3: surface-hib: CPU%d rdist: cannot disable LPIs (CTLR %08x -> %08x WAKER %08x)\n",
++			       cpu, ctlr, readl_relaxed(rb + GICR_CTLR),
++			       readl_relaxed(rb + GICR_WAKER));
++		} else {
++			done++;
++		}
++	}
++	pr_info("GICv3: surface-hib: LPIs disabled on %d other redistributors (%d stuck), TYPER=%llx, before reprogramming PROPBASER %llx (ours %llx)\n",
++		done, stuck, (unsigned long long)gic_read_typer(rbase + GICR_TYPER),
++		(unsigned long long)prop,
++		(unsigned long long)gic_rdists->prop_table_pa);
++}
++
+ static void its_cpu_init_lpis(void)
+ {
+ 	void __iomem *rbase = gic_data_rdist_rd_base();
+@@ -5206,6 +5266,7 @@
+ 	struct its_node *its;
+ 	int ret;
+ 
++	its_hib_disable_all_rdists();
+ 	its_hib_fix_rdist("syscore resume");
+ 
+ 	raw_spin_lock(&its_lock);

@@ -1,0 +1,165 @@
+--- a/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
++++ b/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
+@@ -574,6 +574,8 @@
+ static NvU64  s_shRecFrees;
+ static NvBool s_shRecBroken;
+ static NvBool s_shRecReplaying;
++static NvU64  s_shRecPmSkipped;
++extern int surface_hib_recpm; /* nv.c */
+ static NvBool s_shLastRecorded;
+ static NvU32  s_shSet[SURFACE_HIB_SET_MAX];
+ 
+@@ -717,6 +719,20 @@
+             rpc_gsp_rm_control_v03_00 *c = (rpc_gsp_rm_control_v03_00 *)h->rpc_message_data;
+             t.bTagged = 1;
+             t.hClient = c->hClient; t.hObject = c->hObject; t.cmd = c->cmd;
++            //
++            // iter66: controls sent inside the RM suspend/resume code path
++            // (state unload: "disable channel scheduling" and friends; state
++            // load re-sends its own) must not be replayed into a fresh GSP-RM
++            // (hibsess66a: no channel made progress after the replay).
++            //
++            if ((surface_hib_recpm != 0) && pGpu->getProperty(pGpu, PDB_PROP_GPU_IN_PM_CODEPATH))
++            {
++                if (s_shRecPmSkipped < 80)
++                    NV_PRINTF(LEVEL_ERROR, "surface-hib: rpcrec: PM-path control not recorded #%llu cmd=0x%x hClient=%x hObject=%x\n",
++                              s_shRecPmSkipped, c->cmd, c->hClient, c->hObject);
++                s_shRecPmSkipped++;
++                return;
++            }
+             break;
+         }
+         case NV_VGPU_MSG_FUNCTION_ALLOC_MEMORY:
+@@ -5797,6 +5813,42 @@
+     return pMemDesc;
+ }
+ 
++static NvU32 _surfaceHibChram(OBJGPU *pGpu, KernelChannel *pKc, NvU32 *pRunlist)
++{
++    KernelFifo *pKernelFifo = GPU_GET_KERNEL_FIFO(pGpu);
++    NvU32 base = 0, rl = kchannelGetRunlistId(pKc);
++    *pRunlist = rl;
++    if ((pKernelFifo == NULL) ||
++        (kfifoEngineInfoXlate_HAL(pGpu, pKernelFifo, ENGINE_INFO_TYPE_RUNLIST, rl,
++                                  ENGINE_INFO_TYPE_CHRAM_PRI_BASE, &base) != NV_OK) || (base == 0))
++        return 0xdead0000;
++    return GPU_REG_RD32(pGpu, base + pKc->ChID * 4);
++}
++
++/* iter66: one line per kernel channel: CHRAM register (bit1 enable, 2 next, 3 busy, 4 pbdma faulted,
++ * 5 eng faulted, 6 on pbdma, 7 on eng, 8 pending, 9 ctx reload, 10 pbdma busy, 11 eng busy, 12 acquire fail)
++ * and USERD GP_GET / GP_PUT. */
++void kgspSurfaceHibChanDump(OBJGPU *pGpu, const char *tag)
++{
++    static NvU32 u[SH_CHAN_BYTES / 4];
++    KernelFifo *pKernelFifo = GPU_GET_KERNEL_FIFO(pGpu);
++    KernelChannel *pKc;
++    CHANNEL_ITERATOR it;
++    NvU32 n = 0;
++
++    if ((pKernelFifo == NULL) || (pGpu->pGpuArch == NULL) || !pGpu->pGpuArch->bGpuArchIsZeroFb)
++        return;
++    kfifoGetChannelIterator(pGpu, pKernelFifo, &it, INVALID_RUNLIST_ID);
++    while ((n < 64) && (kfifoGetNextKernelChannel(pGpu, pKernelFifo, &it, &pKc) == NV_OK))
++    {
++        NvU32 rl = 0, chram = _surfaceHibChram(pGpu, pKc, &rl);
++        NvBool bU = _surfaceHibCopy(pGpu, pKc->pUserdSubDeviceMemDesc[0], u, NV_FALSE);
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: chandump[%s]: ch %u rl %u hClient=%x CHRAM=0x%x USERD GP_GET %x GP_PUT %x\n",
++                  tag, pKc->ChID, rl, RES_GET_CLIENT_HANDLE(pKc), chram, bU ? u[34] : 0xdead, bU ? u[35] : 0xdead);
++        n++;
++    }
++}
++
+ static void _surfaceHibChanSave(OBJGPU *pGpu)
+ {
+     KernelFifo *pKernelFifo = GPU_GET_KERNEL_FIFO(pGpu);
+@@ -5852,7 +5904,13 @@
+             _surfaceHibCopy(pGpu, pKc->pFifoHalData[0]->pInstanceBlockDesc, now, NV_FALSE))
+         {
+             for (k = 0; k < SH_CHAN_BYTES / 4; k++)
+-                if (now[k] != c->ramfc[k]) { dR++; if (firstR == 0xffff) firstR = k; }
++                if (now[k] != c->ramfc[k])
++                {
++                    if (dR < 40)
++                        NV_PRINTF(LEVEL_ERROR, "surface-hib: chanstate: ch %u rl? hClient=%x RAMFC[%u] saved %08x fresh %08x\n",
++                                  c->chid, RES_GET_CLIENT_HANDLE(pKc), k, c->ramfc[k], now[k]);
++                    dR++; if (firstR == 0xffff) firstR = k;
++                }
+             rNow0 = now[0]; rNow5 = now[5];
+             if ((dR != 0) && (surface_hib_chanstate == 1) &&
+                 _surfaceHibCopy(pGpu, pKc->pFifoHalData[0]->pInstanceBlockDesc, c->ramfc, NV_TRUE))
+@@ -6004,6 +6062,8 @@
+     _surfaceHibProbe(pGpu, "post", 40);
+     _surfaceHibChanRestore(pGpu);
+     s_shRecReplaying = NV_FALSE;
++    NV_PRINTF(LEVEL_ERROR, "surface-hib: rpcrec: PM-path controls not recorded so far: %llu (recpm=%d)\n", s_shRecPmSkipped, surface_hib_recpm);
++    kgspSurfaceHibChanDump(pGpu, "after-replay");
+     osGetPerformanceCounter(&t1);
+     NV_PRINTF(LEVEL_ERROR, "surface-hib: rpcrec: replay done status=0x%x sent=%u waited=%u same=%u mismatch=%u pollfail=%u in %llu ms, hInternal=%x/%x/%x\n",
+               st, nSent, nWaited, nSame, nMismatch, nPollFail, (t1 - t0) / 1000000ULL,
+--- a/src/nvidia/src/kernel/gpu/fifo/kernel_fifo_init.c
++++ b/src/nvidia/src/kernel/gpu/fifo/kernel_fifo_init.c
+@@ -92,7 +92,10 @@
+         // never got the "disable" of the suspend, so it answers the "enable"
+         // with 0x40 (hibsess61a/63a). Its channels are already schedulable.
+         //
+-        if (surface_hib_cold_load)
++        extern int surface_hib_fifotoggle; /* nv.c */
++        if (surface_hib_cold_load && (surface_hib_fifotoggle != 0))
++            NV_PRINTF(LEVEL_ERROR, "surface-hib: cold stateLoad: KernelFifo: sending the scheduling toggle (fifotoggle=1)\n");
++        if (surface_hib_cold_load && (surface_hib_fifotoggle == 0))
+         {
+             NV_PRINTF(LEVEL_ERROR, "surface-hib: cold stateLoad: KernelFifo: scheduling toggle skipped\n");
+             return NV_OK;
+--- a/src/nvidia/src/kernel/gpu/gpu_suspend.c
++++ b/src/nvidia/src/kernel/gpu/gpu_suspend.c
+@@ -498,7 +498,11 @@
+         GPU_STATE_FLAGS_PRESERVING | GPU_STATE_FLAGS_PM_TRANSITION);
+ 
+     if (surface_hib_cold_load)
++    {
++        extern void kgspSurfaceHibChanDump(OBJGPU *pGpu, const char *tag); /* kernel_gsp.c */
+         NV_PRINTF(LEVEL_ERROR, "surface-hib: cold stateLoad done status=0x%x\n", status);
++        kgspSurfaceHibChanDump(pGpu, "after-stateload");
++    }
+     surface_hib_cold_load = 0;
+     if (status != NV_OK)
+     {
+--- a/src/nvidia/src/kernel/gpu/mem_mgr/channel_utils.c
++++ b/src/nvidia/src/kernel/gpu/mem_mgr/channel_utils.c
+@@ -439,6 +439,20 @@
+         NV_ASSERT_OR_RETURN(pPutIndex != NULL, NV_ERR_INVALID_STATE);
+         *pPutIndex = putIndex;
+     }
++    else
++    {
++        // surface-hib (iter66): why is the ring full?
++        static NvU32 s_n;
++        extern void kgspSurfaceHibChanDump(OBJGPU *pGpu, const char *tag); /* kernel_gsp.c */
++        if (s_n < 4)
++        {
++            NV_PRINTF(LEVEL_ERROR, "surface-hib: cediag: ring full: ch %u hClient=%x get(sema)=%u put=%u lastSubmitted=%u entries=%u finishPayload=%u\n",
++                      pChannel->channelId, pChannel->hClient, getIndex, putIndex, pChannel->lastSubmittedEntry,
++                      pChannel->channelNumGpFifioEntries, READ_CHANNEL_PAYLOAD_SEMA(pChannel));
++            kgspSurfaceHibChanDump(pGpu, "ce-timeout");
++            s_n++;
++        }
++    }
+ 
+     return status;
+ }
+--- a/kernel-open/nvidia/nv.c
++++ b/kernel-open/nvidia/nv.c
+@@ -5618,6 +5618,12 @@
+ int surface_hib_rpcrec = 1;
+ module_param(surface_hib_rpcrec, int, 0644);
+ MODULE_PARM_DESC(surface_hib_rpcrec, "surface-hib: RM RPC recorder: 0=off, 1=record and replay into the fresh GSP-RM at hibernate resume (bootmode=4), 2=record only");
++int surface_hib_recpm = 1;
++module_param(surface_hib_recpm, int, 0644);
++MODULE_PARM_DESC(surface_hib_recpm, "surface-hib: 1=do not record control RPCs sent inside the RM suspend/resume code path (iter66), 0=record them (old)");
++int surface_hib_fifotoggle = 0;
++module_param(surface_hib_fifotoggle, int, 0644);
++MODULE_PARM_DESC(surface_hib_fifotoggle, "surface-hib: cold state load: 0=skip the FIFO scheduling toggle (iter64), 1=send it");
+ int surface_hib_chanstate = 1;
+ module_param(surface_hib_chanstate, int, 0644);
+ MODULE_PARM_DESC(surface_hib_chanstate, "surface-hib: channel RAMFC/USERD around the RPC replay: 0=off, 1=save before and write back after, 2=compare and log only");

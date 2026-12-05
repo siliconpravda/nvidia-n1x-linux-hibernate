@@ -1,0 +1,32 @@
+--- a/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
++++ b/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
+@@ -5386,7 +5386,16 @@
+         _kgspHeartbeatInit(pGpu, pKernelGsp);
+     }
+ 
+-    if (pKernelGsp->pExternalBindata != NULL)
++    //
++    // surface-hib (iter53): on a zero-FB chip keep the external bindata
++    // (ucodes_*.bin radix3). A hibernate resume boots a fresh GSP-RM
++    // (surface_hib_bootmode=4) and that GSP-RM needs bindataArgs again:
++    // without it its bindata loader callback is never registered and the
++    // first engine state-init that acquires an external ucode fails GSP_INIT
++    // with 0x40 (hibsess52a firmware log, assert at 0x100df12).
++    //
++    if ((pKernelGsp->pExternalBindata != NULL) &&
++        !pGpu->pGpuArch->bGpuArchIsZeroFb)
+     {
+         memdescFree(pKernelGsp->pExternalBindata);
+         memdescDestroy(pKernelGsp->pExternalBindata);
+--- a/src/nvidia/src/kernel/gpu/gpu_suspend.c
++++ b/src/nvidia/src/kernel/gpu/gpu_suspend.c
+@@ -417,6 +417,9 @@
+         {
+             NV_PRINTF(LEVEL_ERROR, "surface-hib: cold-normal: bootMode 0x%x -> NORMAL with normal GSP arguments (bootmode=4)\n", bootMode);
+             kgspPopulateGspRmInitArgs(pGpu, pKernelGsp, NULL);
++            NV_PRINTF(LEVEL_ERROR, "surface-hib: cold-normal: external bindata %s size=0x%llx\n",
++                      (pKernelGsp->pExternalBindata != NULL) ? "kept, passed to GSP-RM" : "MISSING",
++                      (NvU64)pKernelGsp->externalBindataSize);
+             bootMode = KGSP_BOOT_MODE_NORMAL;
+             surface_hib_cold_normal = 1;
+         }

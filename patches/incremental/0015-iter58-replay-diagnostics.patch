@@ -1,0 +1,182 @@
+--- src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c.bak-iter58	2026-12-04 19:10:41.570262383 -0500
++++ src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c	2026-12-04 19:10:49.938681913 -0500
+@@ -51,6 +51,11 @@
+ #include "gpu/external_device/external_device.h"
+ #include "kernel/platform/platform_request_handler.h"
+ #include "class/cl2080.h" // NV20_SUBDEVICE_0
++#include "class/cl0000.h" // NV01_ROOT (surface-hib iter58)
++#include "class/cl0080.h" // NV01_DEVICE_0 (surface-hib iter58)
++#ifndef KERNEL_PID
++#define KERNEL_PID (0xFFFFFFFFULL)
++#endif
+ #include "ctrl/ctrl2080/ctrl2080nvd.h"
+ #include "liblogdecode.h"
+ #include "libelf.h"
+@@ -5607,6 +5612,42 @@
+     pKernelGsp->pRegTable = NULL;
+ }
+ 
++
++/*
++ * surface-hib (iter58): probe the fresh GSP-RM with hand-made allocs
++ * (scratch client + device + subdevice), to tell "GSP-RM refuses any device"
++ * from "this recorded request is refused".
++ */
++static NV_STATUS
++_surfaceHibProbe(OBJGPU *pGpu, const char *tag, NvU32 n)
++{
++    RM_API *pRmApi = GPU_GET_PHYSICAL_RMAPI(pGpu);
++    NvHandle hC = 0xc1e7e500 + n, hD = 0x7e570080, hS = 0x7e572080;
++    NV0000_ALLOC_PARAMETERS rp = {0};
++    NV0080_ALLOC_PARAMETERS dp = {0};
++    NV2080_ALLOC_PARAMETERS sp = {0};
++    NV_STATUS stR, stD = 0xffff, stD2 = 0xffff, stS = 0xffff, stF;
++
++    rp.hClient = hC;
++    rp.processID = KERNEL_PID;
++    stR = pRmApi->AllocWithHandle(pRmApi, hC, NV01_NULL_OBJECT, NV01_NULL_OBJECT, NV01_ROOT, &rp, sizeof(rp));
++    if (stR == NV_OK)
++    {
++        stD = pRmApi->AllocWithHandle(pRmApi, hC, hC, hD, NV01_DEVICE_0, &dp, sizeof(dp));
++        if (stD != NV_OK)
++        {
++            dp.hClientShare = hC;
++            stD2 = pRmApi->AllocWithHandle(pRmApi, hC, hC, hD, NV01_DEVICE_0, &dp, sizeof(dp));
++        }
++        if ((stD == NV_OK) || (stD2 == NV_OK))
++            stS = pRmApi->AllocWithHandle(pRmApi, hC, hD, hS, NV20_SUBDEVICE_0, &sp, sizeof(sp));
++    }
++    stF = pRmApi->Free(pRmApi, hC, hC);
++    NV_PRINTF(LEVEL_ERROR, "surface-hib: probe[%s]: root=0x%x device(share 0)=0x%x device(share self)=0x%x subdevice=0x%x free=0x%x\n",
++              tag, stR, stD, stD2, stS, stF);
++    return ((stD == NV_OK) || (stD2 == NV_OK)) ? NV_OK : NV_ERR_INVALID_ARGUMENT;
++}
++
+ /*
+  * surface-hib (iter55): send the recorded RM RPCs to the fresh GSP-RM
+  * (called right after a successful cold GSP_INIT at hibernate resume).
+@@ -5617,7 +5658,7 @@
+     OBJRPC *pRpc = pKernelGsp->pRpc;
+     rpc_message_header_v *h = rpcGetVgpuMessageHeader(pRpc);
+     SURFACE_HIB_REC *rec, *r, *q;
+-    NvU32 nSent = 0, nWaited = 0, nPollFail = 0, nMismatch = 0, nSame = 0, nPrinted = 0;
++    NvU32 nSent = 0, nWaited = 0, nPollFail = 0, nMismatch = 0, nSame = 0, nPrinted = 0, nPrintedCtl = 0;
+     NV_STATUS st = NV_OK;
+     NvU64 t0, t1;
+ 
+@@ -5635,6 +5676,18 @@
+ 
+     osGetPerformanceCounter(&t0);
+     s_shRecReplaying = NV_TRUE;
++    {
++        // iter58: does the fresh GSP-RM take a device at all? If not, does it later?
++        NvU32 k;
++        NV_STATUS pst = _surfaceHibProbe(pGpu, "pre", 0);
++        for (k = 1; (pst != NV_OK) && (k <= 30); k++)
++        {
++            osDelay(100);
++            threadStateResetTimeout(pGpu);
++            pst = _surfaceHibProbe(pGpu, "pre-retry", k);
++        }
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: probe: before replay status=0x%x after %u retries\n", pst, k - 1);
++    }
+     for (rec = s_shRecHead; rec != NULL; rec = r)
+     {
+         r = rec;
+@@ -5676,10 +5729,28 @@
+                 status = ((rpc_gsp_rm_alloc_v03_00 *)h->rpc_message_data)->status;
+             else if (q->func == NV_VGPU_MSG_FUNCTION_GSP_RM_CONTROL)
+                 status = ((rpc_gsp_rm_control_v03_00 *)h->rpc_message_data)->status;
++            if (nSent <= 40)
++            {
++                // iter58: the true start of the sequence, match or not
++                NvU32 *w = (NvU32 *)q->data + (sizeof(*h) / 4);
++                NV_PRINTF(LEVEL_ERROR, "surface-hib: rpcrec: seq #%u fn=%u cmd/class=0x%x hClient=%x hObject=%x hParent=%x len=%u cont=%d: result 0x%x status 0x%x (first 0x%x 0x%x) req %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
++                          nSent, q->func, q->cmd, q->hClient, q->hObject, q->hParent, q->length, (int)q->bCont,
++                          result, status, q->result, q->status,
++                          (q->length >= sizeof(*h) + 80) ? w[0] : 0, (q->length >= sizeof(*h) + 80) ? w[1] : 0,
++                          (q->length >= sizeof(*h) + 80) ? w[2] : 0, (q->length >= sizeof(*h) + 80) ? w[3] : 0,
++                          (q->length >= sizeof(*h) + 80) ? w[4] : 0, (q->length >= sizeof(*h) + 80) ? w[5] : 0,
++                          (q->length >= sizeof(*h) + 80) ? w[6] : 0, (q->length >= sizeof(*h) + 80) ? w[7] : 0,
++                          (q->length >= sizeof(*h) + 80) ? w[8] : 0, (q->length >= sizeof(*h) + 80) ? w[9] : 0,
++                          (q->length >= sizeof(*h) + 80) ? w[10] : 0, (q->length >= sizeof(*h) + 80) ? w[11] : 0,
++                          (q->length >= sizeof(*h) + 80) ? w[12] : 0, (q->length >= sizeof(*h) + 80) ? w[13] : 0,
++                          (q->length >= sizeof(*h) + 80) ? w[14] : 0, (q->length >= sizeof(*h) + 80) ? w[15] : 0,
++                          (q->length >= sizeof(*h) + 80) ? w[16] : 0, (q->length >= sizeof(*h) + 80) ? w[17] : 0,
++                          (q->length >= sizeof(*h) + 80) ? w[18] : 0, (q->length >= sizeof(*h) + 80) ? w[19] : 0);
++            }
+             if ((result != q->result) || (status != q->status))
+             {
+                 nMismatch++;
+-                if (nPrinted < 80)
++                if ((q->func == NV_VGPU_MSG_FUNCTION_GSP_RM_CONTROL) ? (nPrintedCtl++ < 30) : (nPrinted < 200))
+                 {
+                     nPrinted++;
+                     NV_PRINTF(LEVEL_ERROR, "surface-hib: rpcrec: replay #%u fn=%u cmd/class=0x%x hClient=%x hObject=%x hParent=%x: result 0x%x status 0x%x (first boot: 0x%x 0x%x)\n",
+@@ -5696,6 +5767,7 @@
+     st = NV_OK;
+ 
+ done:
++    _surfaceHibProbe(pGpu, "post", 40);
+     s_shRecReplaying = NV_FALSE;
+     osGetPerformanceCounter(&t1);
+     NV_PRINTF(LEVEL_ERROR, "surface-hib: rpcrec: replay done status=0x%x sent=%u waited=%u same=%u mismatch=%u pollfail=%u in %llu ms, hInternal=%x/%x/%x\n",
+@@ -5729,6 +5801,58 @@
+ 
+     threadStateResetTimeout(pGpu);
+ 
++    {
++        // surface-hib (iter58): is the GSP_INIT input the same as at first boot?
++        static NvU64 *s_si; static NvU32 s_siCount;
++        static NvU8  *s_rt; static NvU32 s_rtSize;
++        NvU32 i, nd = 0;
++        if ((s_si == NULL) && (pKernelGsp->pEncodedSystemInfo != NULL))
++        {
++            s_siCount = pKernelGsp->encodedSystemInfoCount;
++            s_si = portMemAllocNonPaged(sizeof(NvU64) * (s_siCount + 1));
++            if (s_si != NULL)
++                portMemCopy(s_si, sizeof(NvU64) * s_siCount, pKernelGsp->pEncodedSystemInfo, sizeof(NvU64) * s_siCount);
++            if (pKernelGsp->pRegTable != NULL)
++            {
++                s_rtSize = pKernelGsp->regTableSize;
++                s_rt = portMemAllocNonPaged(s_rtSize + 1);
++                if (s_rt != NULL)
++                    portMemCopy(s_rt, s_rtSize, pKernelGsp->pRegTable, s_rtSize);
++            }
++        }
++        else if ((s_si != NULL) && (pKernelGsp->pEncodedSystemInfo != NULL))
++        {
++            NvU32 n = NV_MIN(s_siCount, pKernelGsp->encodedSystemInfoCount);
++            for (i = 0; i < n; i++)
++            {
++                if (s_si[i] != pKernelGsp->pEncodedSystemInfo[i])
++                {
++                    if (nd++ < 48)
++                        NV_PRINTF(LEVEL_ERROR, "surface-hib: initdiff: sysinfo[%u] first=0x%llx now=0x%llx (prev word 0x%llx)\n",
++                                  i, s_si[i], pKernelGsp->pEncodedSystemInfo[i], (i > 0) ? s_si[i - 1] : 0ULL);
++                }
++            }
++            NV_PRINTF(LEVEL_ERROR, "surface-hib: initdiff: sysinfo words first=%u now=%u differing=%u\n",
++                      s_siCount, pKernelGsp->encodedSystemInfoCount, nd);
++            nd = 0;
++            if ((s_rt != NULL) && (pKernelGsp->pRegTable != NULL))
++            {
++                NvU8 *b = (NvU8 *)pKernelGsp->pRegTable;
++                n = NV_MIN(s_rtSize, pKernelGsp->regTableSize);
++                for (i = 0; i < n; i++)
++                {
++                    if (s_rt[i] != b[i])
++                    {
++                        if (nd++ < 24)
++                            NV_PRINTF(LEVEL_ERROR, "surface-hib: initdiff: registry[%u] first=0x%02x now=0x%02x\n", i, s_rt[i], b[i]);
++                    }
++                }
++                NV_PRINTF(LEVEL_ERROR, "surface-hib: initdiff: registry bytes first=%u now=%u differing=%u\n",
++                          s_rtSize, pKernelGsp->regTableSize, nd);
++            }
++        }
++    }
++
+     status = gmcapiCommand(pGpu, GMCAPI_CMD_GSP_INIT,
+                            pKernelGsp->pEncodedSystemInfo,
+                            sizeof(NvU64) * pKernelGsp->encodedSystemInfoCount,

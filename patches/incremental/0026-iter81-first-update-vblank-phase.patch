@@ -1,0 +1,153 @@
+--- kernel-open/nvidia/nv.c.bak-iter81	2026-12-04 22:48:54.764483095 -0500
++++ kernel-open/nvidia/nv.c	2026-12-04 23:17:26.694633699 -0500
+@@ -5815,6 +5815,68 @@
+     }
+ }
+ 
++/* surface-hib iter81: the first nvkms core update after a hibernate resume shuts
++ * down the head UEFI lit.  Traces 79a (good) / 80a (bad) show the update always
++ * lands 1.0 ms after the end of vblank, which puts the firmware's supervisor-1
++ * restart right on a frame boundary of the hardware head-stop sequence (50/50
++ * hang: supervisor 2 never raised).  nvkms calls this right before that first
++ * kickoff: wait for the end of vblank (0x612074 -> 0) and then N us. */
++int surface_hib_kickphase = 2000;
++module_param(surface_hib_kickphase, int, 0644);
++MODULE_PARM_DESC(surface_hib_kickphase, "surface-hib: send the first nvkms core update after resume N us after the end of vblank (iter81), 0=off");
++static volatile NvU32 *shks_map;
++static u64 shks_t_start, shks_t_edge, shks_t_done;
++static u32 shks_v0, shks_state;
++void nvidia_surface_hib_kick_sync(void)
++{
++    volatile NvU32 *map = shks_map;
++    u64 lim;
++    u32 v;
++
++    shks_state = 0;
++    if ((map == NULL) || (surface_hib_kickphase <= 0))
++        return;
++    preempt_disable();
++    shks_t_start = ktime_get_ns();
++    shks_v0 = map[0x612074 >> 2];
++    shks_state = 1;                         /* no nonzero phase seen */
++    lim = shks_t_start + 30000000ULL;
++    while (((v = map[0x612074 >> 2]) == 0) && (ktime_get_ns() < lim))
++        cpu_relax();
++    if (v != 0)
++    {
++        shks_state = 2;                     /* no return to 0 seen */
++        lim = ktime_get_ns() + 30000000ULL;
++        while (((v = map[0x612074 >> 2]) != 0) && (ktime_get_ns() < lim))
++            cpu_relax();
++        if (v == 0)
++        {
++            shks_t_edge = ktime_get_ns();
++            lim = shks_t_edge + (u64)surface_hib_kickphase * 1000ULL;
++            while (ktime_get_ns() < lim)
++                cpu_relax();
++            shks_state = 3;
++        }
++    }
++    shks_t_done = ktime_get_ns();
++}
++EXPORT_SYMBOL(nvidia_surface_hib_kick_sync);
++void nvidia_surface_hib_kick_report(void)
++{
++    u64 t = ktime_get_ns();
++    if (shks_state == 0)
++    {
++        printk(KERN_WARNING "NVRM: surface-hib: kicksync: off (map %d, kickphase %d)\n", shks_map != NULL, surface_hib_kickphase);
++        return;
++    }
++    preempt_enable();
++    printk(KERN_WARNING "NVRM: surface-hib: kicksync: state %u (3=ok) first 612074=%x waited %llu us, kick %llu us after vblank end (target %d), put written +%llu us\n",
++           shks_state, shks_v0, (unsigned long long)((shks_t_done - shks_t_start) / 1000),
++           (shks_state == 3) ? (unsigned long long)((shks_t_done - shks_t_edge) / 1000) : 0ULL,
++           surface_hib_kickphase, (unsigned long long)((t - shks_t_done) / 1000));
++}
++EXPORT_SYMBOL(nvidia_surface_hib_kick_report);
++
+ int nv_pmops_restore(
+     struct device *dev
+ )
+@@ -5833,6 +5895,8 @@
+     status = nvidia_resume(dev, NV_PM_ACTION_RESUME);
+     surface_hib_dispregs_dump("post-rm-resume");
+     surface_hib_disptrace_start(shd_nv);
++    if ((shd_nv != NULL) && (shd_nv->regs != NULL))
++        shks_map = (volatile NvU32 *)shd_nv->regs->map;
+     shd_nv = NULL;
+     /* iter74: did the RM resume (cold GSP-RM init + replay) change what was just written back? */
+     if (shc_have_data)
+--- kernel-open/nvidia-modeset/nvidia-modeset-linux.c.bak-iter81	2026-12-04 00:33:45.932553931 -0500
++++ kernel-open/nvidia-modeset/nvidia-modeset-linux.c	2026-12-04 23:17:26.694807299 -0500
+@@ -780,6 +780,18 @@
+     return 0;
+ }
+ 
++/* surface-hib iter81: exported by nvidia.ko (nv.c) */
++extern void nvidia_surface_hib_kick_sync(void);
++extern void nvidia_surface_hib_kick_report(void);
++void nvkms_surface_hib_kick_sync(void)
++{
++    nvidia_surface_hib_kick_sync();
++}
++void nvkms_surface_hib_kick_report(void)
++{
++    nvidia_surface_hib_kick_report();
++}
++
+ void nvkms_yield(void)
+ {
+     schedule();
+--- src/nvidia-modeset/src/nvkms-dma.c.bak-iter81	2026-12-04 21:22:14.437454988 -0500
++++ src/nvidia-modeset/src/nvkms-dma.c	2026-12-04 23:17:26.694948676 -0500
+@@ -34,6 +34,10 @@
+ 
+ static void EvoCoreKickoff(NVDmaBufferEvoPtr push_buffer, NvU32 putOffset);
+ 
++/* surface-hib iter81: set by nvKmsResume; the first core channel kickoff after
++ * it is sent at a fixed phase after the end of vblank (see nv.c). */
++NvBool nvSurfaceHibKickArmed = FALSE;
++
+ void nvDmaKickoffEvo(NVEvoChannelPtr pChannel)
+ {
+     NVDmaBufferEvoPtr p = &pChannel->pb;
+@@ -43,6 +47,14 @@
+         return;
+     }
+ 
++    if (nvSurfaceHibKickArmed && ((pChannel->hwclass & 0xff) == 0x7d)) {
++        nvSurfaceHibKickArmed = FALSE;
++        nvkms_surface_hib_kick_sync();
++        EvoCoreKickoff(p, putOffset);
++        nvkms_surface_hib_kick_report();
++        return;
++    }
++
+     EvoCoreKickoff(p, putOffset);
+ }
+ 
+--- src/nvidia-modeset/src/nvkms.c.bak-iter81	2026-12-04 21:22:14.435978303 -0500
++++ src/nvidia-modeset/src/nvkms.c	2026-12-04 23:17:26.695529844 -0500
+@@ -7014,6 +7014,10 @@
+             nvEvoLogDevDebug(pDevEvo, EVO_LOG_INFO, "Resuming");
+             nvSurfaceHibTraceStart(3600ULL * 1000000ULL); /* surface-hib iter73 */
+             nvSurfaceHibTraceStep("nvKmsResume begin");
++            {
++                extern NvBool nvSurfaceHibKickArmed; /* surface-hib iter81 */
++                nvSurfaceHibKickArmed = TRUE;
++            }
+ 
+             if (nvResumeDevEvo(pDevEvo)) {
+                 nvSurfaceHibTraceStep("nvResumeDevEvo ok");
+--- src/nvidia-modeset/os-interface/include/nvidia-modeset-os-interface.h.bak-iter81	2026-12-04 00:33:46.024295137 -0500
++++ src/nvidia-modeset/os-interface/include/nvidia-modeset-os-interface.h	2026-12-04 23:17:26.694906900 -0500
+@@ -161,6 +161,8 @@
+                          const void *kptr,
+                          size_t n);
+ void   nvkms_yield      (void);
++void   nvkms_surface_hib_kick_sync(void);   /* surface-hib iter81 */
++void   nvkms_surface_hib_kick_report(void);
+ void   nvkms_dump_stack (void);
+ NvBool nvkms_syncpt_op  (enum NvKmsSyncPtOp op,
+                          NvKmsSyncPtOpParams *params);

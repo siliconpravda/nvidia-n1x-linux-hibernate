@@ -1,0 +1,1184 @@
+
+--- a/kernel-open/nvidia/nv.c	2026-09-09 14:55:37.000000000 -0400
++++ b/kernel-open/nvidia/nv.c	2026-12-04 14:04:59.223839650 -0500
+@@ -118,6 +118,35 @@
+ 
+ MODULE_LICENSE("Dual MIT/GPL");
+ 
++int surface_hib_mode = 0;
++module_param(surface_hib_mode, int, 0644);
++MODULE_PARM_DESC(surface_hib_mode, "surface-hib: 0=vendor hibernate, 1=zero-FB hibernate as standby");
++int surface_hib_fbsr = 1;
++int surface_hib_fbsr_mb = 16;
++module_param(surface_hib_fbsr_mb, int, 0644);
++MODULE_PARM_DESC(surface_hib_fbsr_mb, "surface-hib: MiB of sysmem passed as hSysMem in the zero-FB FBSR_INIT (also tried x8, x32; 0 = none)");
++module_param(surface_hib_fbsr, int, 0644);
++MODULE_PARM_DESC(surface_hib_fbsr, "surface-hib: zero-FB hibernate: 0=vendor (no FBSR_INIT), 1=send FBSR_INIT with the SR meta address (fail suspend on error), 2=send, ignore error");
++int surface_hib_carve = 1;
++module_param(surface_hib_carve, int, 0644);
++MODULE_PARM_DESC(surface_hib_carve, "surface-hib: save the GPU's display carveout (outside System RAM, so not in the hibernation image) at hibernate freeze and write it back at restore: 0=off, 1=the carveout regions GSP-RM reports, 2=all IOMMU direct regions of the GPU (debug)");
++int surface_hib_carve_verify = 1;
++module_param(surface_hib_carve_verify, int, 0644);
++MODULE_PARM_DESC(surface_hib_carve_verify, "surface-hib: 1=re-read the display carveout after writing it back and log mismatches");
++/* surface-hib: filled by RM (memmgrSavePowerMgmtState_KERNEL) on the hibernate path */
++unsigned long long surface_hib_co_base[8];
++unsigned long long surface_hib_co_size[8];
++unsigned int       surface_hib_co_type[8];
++unsigned int       surface_hib_co_count;
++/*
++ * surface-hib: 1 from a successful nv_pmops_freeze (RM suspended for a hibernation image; thaw is a
++ * no-op) until the RM is resumed again. It is part of the image, so the restored kernel sees 1 too.
++ */
++int surface_hib_frozen;
++int surface_hib_flr = 0;
++module_param(surface_hib_flr, int, 0644);
++MODULE_PARM_DESC(surface_hib_flr, "surface-hib: 1=PCI function reset before the RM resume of a hibernate restore (and the live cycle)");
++
+ MODULE_INFO(supported, "external");
+ MODULE_VERSION(NV_VERSION_STRING);
+ MODULE_DESCRIPTION("NVIDIA core GPU kernel module");
+@@ -190,6 +219,7 @@
+ #include <linux/suspend.h>
+ 
+ static int nv_pm_notifier(struct notifier_block *nb, unsigned long event, void *unused);
++extern struct notifier_block surface_hib_pm_nb; /* surface-hib */
+ static struct notifier_block nv_pm_nb = {
+     .notifier_call = nv_pm_notifier,
+ };
+@@ -1072,6 +1102,12 @@
+ 
+     __nv_init_sp = sp;
+ 
++#if defined(CONFIG_PM)
++    /* surface-hib: last step of init, cannot fail the load */
++    if (register_pm_notifier(&surface_hib_pm_nb) != 0)
++        nv_printf(NV_DBG_ERRORS, "NVRM: surface-hib: failed to register the PM notifier\n");
++#endif
++
+     return 0;
+ 
+ partial_chrdev_exit:
+@@ -1113,6 +1149,10 @@
+ {
+     nvidia_stack_t *sp = __nv_init_sp;
+ 
++#if defined(CONFIG_PM)
++    unregister_pm_notifier(&surface_hib_pm_nb);
++#endif
++
+     nv_unregister_chrdev(NV_MINOR_DEVICE_NUMBER_CONTROL_DEVICE, 1,
+         &nv_linux_control_device_cdev);
+     nv_unregister_chrdev(0, NV_MINOR_DEVICE_NUMBER_REGULAR_MAX + 1,
+@@ -5197,6 +5237,344 @@
+     return (status == NV_OK) ? 0 : -EIO;
+ }
+ 
++/*
++ * surface-hib: carveout save/restore across hibernate.
++ *
++ * On the N1X (GB20B, zero-FB) the firmware reserves memory for the GPU that
++ * is described to the OS only as IOMMU direct (IORT RMR) regions: the display
++ * scanout carveout + firmware console (CPU readable, RM allocates scanout
++ * surfaces there) and the GSP WPR (CPU reads zeros). None of it is System RAM,
++ * so swsusp does not put it into the hibernation image and its contents are
++ * gone after the power-off. RM assumes it is ordinary system memory that
++ * survives suspend. Save every non-zero page of those regions into normal
++ * kernel pages at freeze (they then travel in the image) and write them back
++ * before the RM resume in the restored kernel. Regions that read as all
++ * zeros at save time (the WPR) are never touched again.
++ */
++#include <linux/iommu.h>
++#include <linux/xarray.h>
++#include <linux/workqueue.h>
++#include <linux/io.h>
++#include <linux/ktime.h>
++#include <linux/libnvdimm.h>
++
++#define SHC_MAX_REGIONS 8
++#define SHC_CHUNK_SIZE  (256ULL << 20)
++
++enum { SHC_OP_SAVE, SHC_OP_RESTORE, SHC_OP_WIPE, SHC_OP_VERIFY };
++
++struct shc_region {
++    phys_addr_t start;
++    u64         size;
++    u64         saved;
++};
++
++struct shc_job {
++    struct work_struct work;
++    phys_addr_t start;
++    size_t      size;
++    int         op;
++    unsigned int region;
++    u64 n_saved, n_restored, n_zeroed, n_mismatch, n_err;
++};
++
++static struct shc_region shc_regions[SHC_MAX_REGIONS];
++static unsigned int shc_nr_regions;
++static DEFINE_XARRAY(shc_pages);        /* pfn -> struct page * holding the saved copy */
++static bool shc_have_data;
++static unsigned int shc_wipe_level;     /* live-cycle test only */
++
++static void shc_worker(struct work_struct *w)
++{
++    struct shc_job *job = container_of(w, struct shc_job, work);
++    void *base = memremap(job->start, job->size, MEMREMAP_WB);
++    size_t off;
++    bool dirty = false;
++
++    if (base == NULL)
++    {
++        job->n_err++;
++        return;
++    }
++
++    /*
++     * The GPU is not guaranteed to be IO-coherent with the CPU caches, and this
++     * is a cached alias: push out anything dirty, then drop the lines so that
++     * the reads below come from memory (what dma_sync_*_for_cpu would do).
++     */
++    if ((job->op == SHC_OP_SAVE) || (job->op == SHC_OP_VERIFY))
++    {
++        arch_wb_cache_pmem(base, job->size);
++        arch_invalidate_pmem(base, job->size);
++    }
++
++    for (off = 0; off < job->size; off += PAGE_SIZE)
++    {
++        void *p = base + off;
++        unsigned long pfn = PHYS_PFN(job->start + off);
++        struct page *pg;
++
++        switch (job->op)
++        {
++            case SHC_OP_SAVE:
++                if (memchr_inv(p, 0, PAGE_SIZE) == NULL)
++                    break;
++                pg = alloc_page(GFP_KERNEL | __GFP_NOWARN);
++                if (pg == NULL)
++                {
++                    job->n_err++;
++                    break;
++                }
++                memcpy(page_address(pg), p, PAGE_SIZE);
++                if (xa_err(xa_store(&shc_pages, pfn, pg, GFP_KERNEL)))
++                {
++                    __free_page(pg);
++                    job->n_err++;
++                    break;
++                }
++                job->n_saved++;
++                break;
++
++            case SHC_OP_RESTORE:
++                pg = xa_load(&shc_pages, pfn);
++                if (pg != NULL)
++                {
++                    memcpy(p, page_address(pg), PAGE_SIZE);
++                    job->n_restored++;
++                    dirty = true;
++                }
++                else if (memchr_inv(p, 0, PAGE_SIZE) != NULL)
++                {
++                    memset(p, 0, PAGE_SIZE);
++                    job->n_zeroed++;
++                    dirty = true;
++                }
++                break;
++
++            case SHC_OP_WIPE:   /* test only: simulate the power loss */
++                pg = xa_load(&shc_pages, pfn);
++                if (pg != NULL)
++                {
++                    memset(p, 0, PAGE_SIZE);
++                    dirty = true;
++                }
++                else if ((shc_wipe_level >= 2) && ((off & (SHC_CHUNK_SIZE / 4 - 1)) == 0))
++                {
++                    /* leave some junk in a page that was empty, as firmware would */
++                    memset(p, 0x5a, 64);
++                    dirty = true;
++                }
++                break;
++
++            case SHC_OP_VERIFY:
++                pg = xa_load(&shc_pages, pfn);
++                if (pg != NULL)
++                {
++                    if (memcmp(p, page_address(pg), PAGE_SIZE) != 0)
++                        job->n_mismatch++;
++                }
++                else if (memchr_inv(p, 0, PAGE_SIZE) != NULL)
++                {
++                    job->n_mismatch++;
++                }
++                break;
++        }
++
++        if ((off & ((8UL << 20) - 1)) == 0)
++            cond_resched();
++    }
++
++    /* make sure the device sees the data even if it is not IO-coherent, keep no cached copy */
++    if (dirty)
++    {
++        arch_wb_cache_pmem(base, job->size);
++        arch_invalidate_pmem(base, job->size);
++    }
++
++    memunmap(base);
++}
++
++static u64 shc_run(int op, const char *what)
++{
++    struct shc_job *jobs;
++    unsigned int r, n = 0, i;
++    u64 saved = 0, restored = 0, zeroed = 0, mismatch = 0, err = 0;
++    ktime_t t0 = ktime_get();
++
++    for (r = 0; r < shc_nr_regions; r++)
++    {
++        if ((op != SHC_OP_SAVE) && (shc_regions[r].saved == 0))
++            continue;
++        n += DIV_ROUND_UP_ULL(shc_regions[r].size, SHC_CHUNK_SIZE);
++    }
++    if (n == 0)
++        return 0;
++
++    jobs = kvcalloc(n, sizeof(*jobs), GFP_KERNEL);
++    if (jobs == NULL)
++    {
++        printk(KERN_ERR "NVRM: surface-hib: carveout %s: no memory for %u jobs\n", what, n);
++        return 1;
++    }
++
++    n = 0;
++    for (r = 0; r < shc_nr_regions; r++)
++    {
++        u64 off;
++
++        if ((op != SHC_OP_SAVE) && (shc_regions[r].saved == 0))
++            continue;
++        for (off = 0; off < shc_regions[r].size; off += SHC_CHUNK_SIZE)
++        {
++            struct shc_job *job = &jobs[n++];
++
++            job->start  = shc_regions[r].start + off;
++            job->size   = min_t(u64, SHC_CHUNK_SIZE, shc_regions[r].size - off);
++            job->op     = op;
++            job->region = r;
++            INIT_WORK(&job->work, shc_worker);
++            queue_work(system_unbound_wq, &job->work);
++        }
++    }
++
++    for (i = 0; i < n; i++)
++    {
++        flush_work(&jobs[i].work);
++        saved    += jobs[i].n_saved;
++        restored += jobs[i].n_restored;
++        zeroed   += jobs[i].n_zeroed;
++        mismatch += jobs[i].n_mismatch;
++        err      += jobs[i].n_err;
++        if (op == SHC_OP_SAVE)
++            shc_regions[jobs[i].region].saved += jobs[i].n_saved;
++    }
++    kvfree(jobs);
++
++    printk(KERN_ERR "NVRM: surface-hib: carveout %s: %u chunks in %lld ms: saved=%llu restored=%llu zeroed=%llu mismatch=%llu errors=%llu\n",
++           what, n, ktime_ms_delta(ktime_get(), t0), saved, restored, zeroed, mismatch, err);
++
++    return err + mismatch;
++}
++
++static void surface_hib_carve_free(void)
++{
++    struct page *pg;
++    unsigned long idx;
++
++    xa_for_each(&shc_pages, idx, pg)
++        __free_page(pg);
++    xa_destroy(&shc_pages);
++    shc_nr_regions = 0;
++    shc_have_data = false;
++}
++
++static void shc_add_region(phys_addr_t start, u64 size, const char *what)
++{
++    phys_addr_t end;
++    unsigned int r, k;
++
++    /* whole pages only, never beyond what was described */
++    end   = (start + size) & PAGE_MASK;
++    start = PAGE_ALIGN(start);
++    if ((size == 0) || (end <= start))
++        return;
++
++    /* memory the kernel owns is saved by swsusp itself */
++    if (region_intersects(start, end - start, IORESOURCE_SYSTEM_RAM,
++                          IORES_DESC_NONE) != REGION_DISJOINT)
++    {
++        printk(KERN_ERR "NVRM: surface-hib: carveout %s %pa-%pa overlaps System RAM, skipped\n",
++               what, &start, &end);
++        return;
++    }
++
++    /* keep the list sorted and non-overlapping (two workers must never share a page) */
++    for (r = 0; r < shc_nr_regions; r++)
++    {
++        phys_addr_t rs = shc_regions[r].start, re = rs + shc_regions[r].size;
++
++        if ((start <= re) && (rs <= end))
++        {
++            start = min(start, rs);
++            end   = max(end, re);
++            for (k = r + 1; k < shc_nr_regions; k++)
++                shc_regions[k - 1] = shc_regions[k];
++            shc_nr_regions--;
++            r--;
++        }
++    }
++    if (shc_nr_regions >= SHC_MAX_REGIONS)
++    {
++        printk(KERN_ERR "NVRM: surface-hib: carveout %s %pa-%pa dropped (too many regions)\n",
++               what, &start, &end);
++        return;
++    }
++    shc_regions[shc_nr_regions].start = start;
++    shc_regions[shc_nr_regions].size  = end - start;
++    shc_regions[shc_nr_regions].saved = 0;
++    shc_nr_regions++;
++}
++
++static int surface_hib_carve_save(struct pci_dev *pdev)
++{
++    unsigned int r;
++    u64 errors;
++
++    surface_hib_carve_free();
++
++    if (surface_hib_carve == 2)
++    {
++        struct iommu_resv_region *rr;
++        LIST_HEAD(resv);
++
++        iommu_get_resv_regions(&pdev->dev, &resv);
++        list_for_each_entry(rr, &resv, list)
++        {
++            if ((rr->type == IOMMU_RESV_DIRECT) || (rr->type == IOMMU_RESV_DIRECT_RELAXABLE))
++                shc_add_region(rr->start, rr->length, "iommu-direct");
++        }
++        iommu_put_resv_regions(&pdev->dev, &resv);
++    }
++    else
++    {
++        if (surface_hib_co_count == 0)
++            printk(KERN_ERR "NVRM: surface-hib: carveout: RM reported no carveout regions, nothing saved\n");
++        for (r = 0; (r < surface_hib_co_count) && (r < ARRAY_SIZE(surface_hib_co_base)); r++)
++            shc_add_region(surface_hib_co_base[r], surface_hib_co_size[r], "rm");
++    }
++
++    if (shc_nr_regions == 0)
++        return 0;
++
++    errors = shc_run(SHC_OP_SAVE, "save");
++    for (r = 0; r < shc_nr_regions; r++)
++    {
++        printk(KERN_ERR "NVRM: surface-hib: carveout region %u: %pa+0x%llx saved %llu pages%s\n",
++               r, &shc_regions[r].start, shc_regions[r].size, shc_regions[r].saved,
++               shc_regions[r].saved ? "" : " (reads as zeros: left alone)");
++    }
++    if (errors != 0)
++    {
++        /* an incomplete copy must never be written back (restore zeroes what it has no copy of) */
++        printk(KERN_ERR "NVRM: surface-hib: carveout save incomplete (%llu errors), dropped\n", errors);
++        surface_hib_carve_free();
++        return -ENOMEM;
++    }
++    shc_have_data = true;
++    return 0;
++}
++
++static void surface_hib_carve_restore(void)
++{
++    if (!shc_have_data)
++        return;
++
++    shc_run(SHC_OP_RESTORE, "restore");
++    if (surface_hib_carve_verify)
++        shc_run(SHC_OP_VERIFY, "verify-after-restore");
++    surface_hib_carve_free();
++}
++
+ int nv_pmops_freeze(
+     struct device *dev
+ )
+@@ -5206,7 +5584,20 @@
+     status = nvidia_suspend(dev, NV_PM_ACTION_HIBERNATE, NV_FALSE);
+ 
+     if (status != NV_OK)
++    {
+         nvidia_resume(dev, NV_PM_ACTION_RESUME);
++    }
++    else if (surface_hib_carve && dev_is_pci(dev) &&
++             (surface_hib_carve_save(to_pci_dev(dev)) != 0))
++    {
++        /* no usable copy of the display carveout: abort the hibernation instead of losing it */
++        nvidia_resume(dev, NV_PM_ACTION_RESUME);
++        return -ENOMEM;
++    }
++    else
++    {
++        surface_hib_frozen = 1;
++    }
+ 
+     return (status == NV_OK) ? 0 : -EIO;
+ }
+@@ -5218,16 +5609,127 @@
+     return 0;
+ }
+ 
++/*
++ * surface-hib (iter27): which GSP boot mode the RM uses on a HIBERNATE resume.
++ * 0 = vendor (SR_RESUME from the SR meta), 1 = boot as SR_WITH_WPR_IN_SYSMEM (state taken from the
++ * WPR carveout; live test only: a real power-off loses the WPR), 2 = SR_RESUME, and if that fails
++ * retry once as SR_WITH_WPR_IN_SYSMEM (keeps a failed live test from killing the GPU).
++ */
++int surface_hib_bootmode = 0;
++module_param(surface_hib_bootmode, int, 0644);
++MODULE_PARM_DESC(surface_hib_bootmode, "surface-hib: GSP boot mode on hibernate resume: 0=SR_RESUME (vendor), 1=WPR-in-sysmem, 2=SR_RESUME then WPR-in-sysmem fallback");
++
++/*
++ * surface-hib (iter27): read-only probe of a physical range that is not System RAM (the GSP WPR
++ * carveout): how many 4K pages are nonzero, plus a checksum. Called from the RM (gpu_suspend.c).
++ */
++void surface_hib_probe_phys(unsigned long long base, unsigned long long size, const char *tag)
++{
++    const u64 chunk = 2ULL << 20;
++    u64 off, pages = 0, nz = 0, sum = 0, first = ~0ULL, last = 0, maperr = 0;
++
++    if ((base == 0) || (size == 0) || (size > (1ULL << 30)) || ((base | size) & (PAGE_SIZE - 1)))
++    {
++        printk(KERN_ERR "NVRM: surface-hib: [%s] probe 0x%llx+0x%llx skipped (bad range)\n", tag, base, size);
++        return;
++    }
++    for (off = 0; off < size; off += chunk)
++    {
++        u64 len = min(chunk, size - off), i, j;
++        const u64 *q = memremap(base + off, len, MEMREMAP_WB);
++        if (q == NULL)
++        {
++            maperr++;
++            continue;
++        }
++        for (i = 0; i < (len >> PAGE_SHIFT); i++)
++        {
++            u64 acc = 0;
++            for (j = 0; j < PAGE_SIZE / 8; j++)
++            {
++                u64 v = q[i * (PAGE_SIZE / 8) + j];
++                acc |= v;
++                sum = ((sum << 1) | (sum >> 63)) ^ v;
++            }
++            pages++;
++            if (acc != 0)
++            {
++                u64 pg = (off >> PAGE_SHIFT) + i;
++                nz++;
++                if (first == ~0ULL) first = pg;
++                last = pg;
++            }
++        }
++        memunmap((void *)q);
++        cond_resched();
++    }
++    printk(KERN_ERR "NVRM: surface-hib: [%s] probe 0x%llx+0x%llx: %llu pages, nonzero %llu (first %llu last %llu) sum=0x%llx maperr=%llu\n",
++           tag, base, size, pages, nz, first, last, sum, maperr);
++}
++
++static void surface_hib_do_flr(struct pci_dev *pdev, const char *who)
++{
++    u32 id0 = 0, id1 = 0;
++    int r;
++
++    pci_read_config_dword(pdev, 0, &id0);
++    pci_save_state(pdev);
++    r = pcie_flr(pdev);
++    pci_restore_state(pdev);
++    pci_read_config_dword(pdev, 0, &id1);
++    printk(KERN_ERR "NVRM: surface-hib: %s FLR rc=%d id %08x -> %08x\n", who, r, id0, id1);
++}
++
+ int nv_pmops_restore(
+     struct device *dev
+ )
+ {
+     NV_STATUS status;
+ 
++    if (surface_hib_flr)
++        surface_hib_do_flr(to_pci_dev(dev), "restore");
++    /* no-op unless nv_pmops_freeze saved the carveout (also covers an aborted hibernate) */
++    surface_hib_carve_restore();
+     status = nvidia_resume(dev, NV_PM_ACTION_RESUME);
++    surface_hib_frozen = 0;
+     return (status == NV_OK) ? 0 : -EIO;
+ }
+ 
++/*
++ * surface-hib: the snapshot was taken (RM suspended by nv_pmops_freeze; nv_pmops_thaw is a no-op so
++ * the GPU stays down while the image is written), but the hibernation did not complete (image write
++ * failed, not enough swap, ...). Nobody resumes the GPU in that case. PM_POST_HIBERNATION also fires
++ * after a real restore, but there nv_pmops_restore has already cleared the flag.
++ */
++static int surface_hib_pm_notifier(struct notifier_block *nb, unsigned long event, void *unused)
++{
++    nv_linux_state_t *nvl;
++
++    if ((event != PM_POST_HIBERNATION) || !surface_hib_frozen)
++        return NOTIFY_DONE;
++
++    printk(KERN_ERR "NVRM: surface-hib: hibernation did not complete, resuming the GPU\n");
++    LOCK_NV_LINUX_DEVICES();
++    for (nvl = nv_linux_devices; nvl != NULL; nvl = nvl->next)
++    {
++        NV_STATUS st;
++
++        surface_hib_carve_restore();
++        st = nvidia_resume(nvl->dev, NV_PM_ACTION_RESUME);
++        printk(KERN_ERR "NVRM: surface-hib: post-hibernation resume status=0x%x\n", st);
++    }
++    UNLOCK_NV_LINUX_DEVICES();
++    surface_hib_frozen = 0;
++
++    return NOTIFY_OK;
++}
++
++/* priority 1: before nv_pm_nb (NVreg_UseKernelSuspendNotifiers), which needs the RM up */
++struct notifier_block surface_hib_pm_nb = {
++    .notifier_call = surface_hib_pm_notifier,
++    .priority      = 1,
++};
++
+ int nv_pmops_poweroff(
+     struct device *dev
+ )
+@@ -5235,6 +5737,72 @@
+     return 0;
+ }
+ 
++/*
++ * surface-hib: live test of the kernel hibernate RM path without hibernating.
++ * echo <secs> > /sys/module/nvidia/parameters/surface_hib_cycle
++ * Runs what nv_pmops_freeze + nv_pmops_restore do (nvidia_suspend(HIBERNATE)
++ * then nvidia_resume(RESUME)) on every GPU. Use only after
++ * `nvidia-sleep.sh hibernate` (procfs) quiesced modeset/UVM, as in a real
++ * hibernate; finish with `nvidia-sleep.sh resume`.
++ */
++static int surface_hib_cycle_set(const char *val, const struct kernel_param *kp)
++{
++    unsigned int secs = 0, wipe = 0;
++    nv_linux_state_t *nvl;
++    NV_STATUS st = NV_OK;
++
++    /*
++     * "HOLD" or "HOLD:WIPE". WIPE=1 zeroes the saved carveout pages during the hold
++     * (simulated power loss), WIPE=2 also writes junk into pages that were empty.
++     */
++    if (sscanf(val, "%u:%u", &secs, &wipe) < 1)
++        return -EINVAL;
++    shc_wipe_level = wipe;
++
++    LOCK_NV_LINUX_DEVICES();
++    for (nvl = nv_linux_devices; nvl != NULL; nvl = nvl->next)
++    {
++        printk(KERN_ERR "NVRM: surface-hib: cycle begin (mode=%d fbsr=%d carve=%d wipe=%u flr=%d bootmode=%d hold=%us)\n",
++               surface_hib_mode, surface_hib_fbsr, surface_hib_carve, wipe, surface_hib_flr, surface_hib_bootmode, secs);
++        st = nvidia_suspend(nvl->dev, NV_PM_ACTION_HIBERNATE, NV_FALSE);
++        printk(KERN_ERR "NVRM: surface-hib: cycle suspend(HIBERNATE) status=0x%x\n", st);
++        if (st != NV_OK)
++        {
++            /* same recovery as nv_pmops_freeze */
++            nvidia_resume(nvl->dev, NV_PM_ACTION_RESUME);
++            break;
++        }
++        if (surface_hib_carve && (nvl->pci_dev != NULL))
++        {
++            if (surface_hib_carve_save(nvl->pci_dev) != 0)
++            {
++                /* same as nv_pmops_freeze: give up, bring the GPU back */
++                st = nvidia_resume(nvl->dev, NV_PM_ACTION_RESUME);
++                printk(KERN_ERR "NVRM: surface-hib: cycle aborted (carveout save failed), resume status=0x%x\n", st);
++                st = NV_ERR_NO_MEMORY;
++                break;
++            }
++            if (wipe && shc_have_data)
++            {
++                shc_run(SHC_OP_WIPE, "wipe(test)");
++                shc_run(SHC_OP_VERIFY, "verify-after-wipe(expect mismatch)");
++            }
++        }
++        if (secs)
++            msleep(secs * 1000);
++        if (surface_hib_flr)
++            surface_hib_do_flr(nvl->pci_dev, "cycle");
++        surface_hib_carve_restore();
++        st = nvidia_resume(nvl->dev, NV_PM_ACTION_RESUME);
++        printk(KERN_ERR "NVRM: surface-hib: cycle resume status=0x%x\n", st);
++    }
++    UNLOCK_NV_LINUX_DEVICES();
++
++    return (st == NV_OK) ? 0 : -EIO;
++}
++static const struct kernel_param_ops surface_hib_cycle_ops = { .set = surface_hib_cycle_set };
++module_param_cb(surface_hib_cycle, &surface_hib_cycle_ops, NULL, 0200);
++
+ static int
+ nvidia_transition_dynamic_power(
+     struct device *dev,
+
+--- a/kernel-open/nvidia/nv-pci.c	2026-09-09 14:55:37.000000000 -0400
++++ b/kernel-open/nvidia/nv-pci.c	2026-12-04 13:30:28.725751675 -0500
+@@ -2962,6 +2962,8 @@
+     nv_pci_remove_helper(pci_dev, true);
+ }
+ 
++
++extern int surface_hib_frozen; /* surface-hib: nv.c */
+ static void
+ nv_pci_shutdown(struct pci_dev *pci_dev)
+ {
+@@ -2978,6 +2980,19 @@
+         return;
+     }
+ 
++    /*
++     * surface-hib: the hibernation image is on disk and the RM was suspended by
++     * nv_pmops_freeze: there is nothing left to shut down, and tearing down a
++     * suspended GPU here hangs the SoC (open-gpu-kernel-modules issue 1579).
++     * The hib4 kernel skips this callback for the power-off case
++     * (hib_skip_shutdown=nvidia); this also covers /sys/power/disk=reboot.
++     */
++    if (surface_hib_frozen)
++    {
++        dev_info(&pci_dev->dev, "NVRM: surface-hib: hibernation image written, skipping shutdown\n");
++        return;
++    }
++
+ #if defined(CONFIG_PM_DEVFREQ)
+     nv_pci_tegra_unregister_devfreq(pci_dev);
+ #endif
+
+--- a/src/nvidia/arch/nvalloc/unix/src/dynamic-power.c	2026-09-09 14:55:37.000000000 -0400
++++ b/src/nvidia/arch/nvalloc/unix/src/dynamic-power.c	2026-12-04 11:26:11.150931487 -0500
+@@ -93,6 +93,8 @@
+ #include <ctrl/ctrl2080/ctrl2080unix.h>
+ #include <gpu/timer/objtmr.h>
+ 
++extern int surface_hib_mode;
++
+ 
+ // mask holding dynamic power supported GPUs
+ static NvU32 dynamicPowerSupportGpuMask = 0;
+@@ -2685,6 +2687,29 @@
+                         nv_priv_t *nvp = NV_GET_NV_PRIV(pNv);
+ 
+                         //
++                        // surface-hib: zero-FB chips (GB10B/GB20B, e.g. N1X) have no
++                        // VRAM. The SR_SUSPEND/SR_RESUME GSP mode used for hibernate
++                        // never releases lockdown on resume there, while the standby
++                        // path (the one s2idle uses) works. Treat hibernate as standby;
++                        // InHibernate stays false, so resume takes the standby path too.
++                        //
++                        // surface_hib_mode (nvidia module param, runtime 0644):
++                        //   0 = vendor behaviour (HIBERNATE -> SR_SUSPEND/SR_RESUME)
++                        //   1 = zero-FB: HIBERNATE handled as STANDBY (patch 0003)
++                        NV_PRINTF(LEVEL_ERROR,
++                                  "surface-hib: rm_power_management action=%d mode=%d zeroFb=%d InHibernate=%d s0ix_pm=%d\n",
++                                  pmAction, surface_hib_mode, pGpu->pGpuArch->bGpuArchIsZeroFb,
++                                  nvp->pm_state.InHibernate, nvp->s0ix_pm_enabled);
++                        if ((surface_hib_mode == 1) &&
++                            (pmAction == NV_PM_ACTION_HIBERNATE) &&
++                            pGpu->pGpuArch->bGpuArchIsZeroFb)
++                        {
++                            NV_PRINTF(LEVEL_ERROR,
++                                      "surface-hib: zero-FB GPU, hibernate via standby path\n");
++                            pmAction = NV_PM_ACTION_STANDBY;
++                        }
++
++                        //
+                         // Before going to S3 or S4, remove idle holdoff which was
+                         // applied during gc6 exit.
+                         //
+
+--- a/src/nvidia/src/kernel/gpu/gpu_suspend.c	2026-09-09 14:55:37.000000000 -0400
++++ b/src/nvidia/src/kernel/gpu/gpu_suspend.c	2026-12-04 14:04:59.224014642 -0500
+@@ -67,6 +67,112 @@
+ // XXX Needs to be further cleaned up. No new code should be placed in this
+ // routine. Please use the per-engine StateLoad() and StateUnload() routines
+ // instead
++
++//
++// surface-hib: debug. Dump the SR meta (written by RM; "internal" is filled by the secure
++// ucode when it saves) and how much of the SR radix3 buffer holds data, with a checksum so
++// that the state right after the GSP unload can be compared with what the restored kernel
++// hands to the SR_RESUME boot. Note: the radix3 page tables alone make ~0.2% of the pages
++// nonzero even when GSP saved nothing.
++//
++static void
++_surfaceHibDumpSr
++(
++    OBJGPU     *pGpu,
++    KernelGsp  *pKernelGsp,
++    const char *tag
++)
++{
++    if (pKernelGsp->pSRMetaDescriptor != NULL)
++    {
++        MEMORY_DESCRIPTOR *pMd = pKernelGsp->pSRMetaDescriptor;
++        NvP64 pVa = NvP64_NULL, pPriv = NvP64_NULL;
++        if (memdescMap(pMd, 0, memdescGetSize(pMd), NV_TRUE, NV_PROTECT_READABLE, &pVa, &pPriv) == NV_OK)
++        {
++            const GspFwSRMeta *m = (const GspFwSRMeta *)NvP64_VALUE(pVa);
++            NvU32 k, nzInt = 0;
++            for (k = 0; k < 32; k++)
++            {
++                if (m->internal[k] != 0) nzInt++;
++            }
++            NV_PRINTF(LEVEL_ERROR, "surface-hib: [%s] SR meta @0x%llx: magic=0x%llx rev=0x%llx addr=0x%llx size=0x%llx flags=0x%x subrev=0x%x internal: %u/32 nonzero [%08x %08x %08x %08x %08x %08x %08x %08x]\n",
++                      tag, (NvU64)memdescGetPhysAddr(pMd, AT_GPU, 0),
++                      m->magic, m->revision, m->sysmemAddrOfSuspendResumeData, m->sizeOfSuspendResumeData,
++                      m->flags, m->subrevision, nzInt,
++                      m->internal[0], m->internal[1], m->internal[2], m->internal[3],
++                      m->internal[4], m->internal[5], m->internal[6], m->internal[7]);
++            memdescUnmap(pMd, NV_TRUE, pVa, pPriv);
++        }
++        else
++        {
++            NV_PRINTF(LEVEL_ERROR, "surface-hib: [%s] SR meta map failed\n", tag);
++        }
++    }
++    else
++    {
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: [%s] no SR meta descriptor\n", tag);
++    }
++
++    if (pKernelGsp->pSRRadix3Descriptor != NULL)
++    {
++        MEMORY_DESCRIPTOR *pMd = pKernelGsp->pSRRadix3Descriptor;
++        NvU64 sz = memdescGetSize(pMd);
++        NvP64 pVa = NvP64_NULL, pPriv = NvP64_NULL;
++        if (memdescMap(pMd, 0, sz, NV_TRUE, NV_PROTECT_READABLE, &pVa, &pPriv) == NV_OK)
++        {
++            const NvU64 *q = (const NvU64 *)NvP64_VALUE(pVa);
++            NvU64 i, j, nz = 0, firstNz = ~0ULL, lastNz = 0, pages = sz >> 12, sum = 0;
++            for (i = 0; i < pages; i++)
++            {
++                NvU64 acc = 0;
++                for (j = 0; j < 512; j++)
++                {
++                    acc |= q[i * 512 + j];
++                    sum = ((sum << 1) | (sum >> 63)) ^ q[i * 512 + j];
++                }
++                if (acc != 0)
++                {
++                    nz++;
++                    if (firstNz == ~0ULL) firstNz = i;
++                    lastNz = i;
++                }
++            }
++            NV_PRINTF(LEVEL_ERROR, "surface-hib: [%s] SR buffer: %llu pages, nonzero %llu (first %llu last %llu) sum=0x%llx\n",
++                      tag, pages, nz, firstNz, lastNz, sum);
++            memdescUnmap(pMd, NV_TRUE, pVa, pPriv);
++        }
++        else
++        {
++            NV_PRINTF(LEVEL_ERROR, "surface-hib: [%s] SR buffer map failed (size 0x%llx)\n", tag, sz);
++        }
++    }
++    else
++    {
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: [%s] no SR radix3 descriptor\n", tag);
++    }
++}
++
++extern void surface_hib_probe_phys(unsigned long long base, unsigned long long size, const char *tag); /* nv.c */
++extern int surface_hib_bootmode; /* nv.c */
++
++static void
++_surfaceHibProbeWpr
++(
++    KernelGsp  *pKernelGsp,
++    const char *tag
++)
++{
++    NvU64 start = pKernelGsp->srRegionsInfo.nonWprHeapOffset + pKernelGsp->srRegionsInfo.nonWprHeapSize;
++    NvU64 end   = pKernelGsp->srRegionsInfo.frtsOffset + pKernelGsp->srRegionsInfo.frtsSize;
++
++    if (end > start)
++    {
++        surface_hib_probe_phys(start & ~0xfffULL, (end - (start & ~0xfffULL) + 0xfffULL) & ~0xfffULL, tag);
++        // the 1 MiB right behind it (FRTS on this chip?)
++        surface_hib_probe_phys(end & ~0xfffULL, 0x100000, "wpr+1M");
++    }
++}
++
+ static NV_STATUS
+ gpuPowerManagementEnter(OBJGPU *pGpu, NvU32 newLevel, NvU32 flags)
+ {
+@@ -134,6 +240,27 @@
+             goto done;
+         }
+ 
++        // surface-hib: debug, hibernate (SR_SUSPEND) path only. Shows whether GSP-RM / the
++        // secure ucode used the SR buffers RM prepared (meta "internal" words, radix3 data).
++        if ((unloadMode == KGSP_UNLOAD_MODE_SR_SUSPEND) ||
++            (unloadMode == KGSP_UNLOAD_MODE_SR_WITH_WPR_IN_SYSMEM))
++        {
++            extern void kgspSurfaceHibDump(OBJGPU *, KernelGsp *, const char *);
++            NV_PRINTF(LEVEL_ERROR, "surface-hib: GSP unloaded, unloadMode=0x%x newLevel=0x%x flags=0x%x\n",
++                      unloadMode, newLevel, flags);
++            kgspSurfaceHibDump(pGpu, pKernelGsp, "post-unload");
++            if (unloadMode == KGSP_UNLOAD_MODE_SR_SUSPEND)
++            {
++                _surfaceHibDumpSr(pGpu, pKernelGsp, "post-unload");
++            }
++            // iter27: is the WPR2 range CPU-readable once GSP is down? (zero-FB only: the
++            // offsets are system-memory addresses there)
++            if (pGpu->pGpuArch->bGpuArchIsZeroFb)
++            {
++                _surfaceHibProbeWpr(pKernelGsp, "wpr post-unload");
++            }
++        }
++
+         if (!IS_GPU_GC6_STATE_ENTERING(pGpu))
+         {
+             kpmuFreeLibosLoggingStructures(pGpu, GPU_GET_KERNEL_PMU(pGpu));
+@@ -261,6 +388,21 @@
+             libosLogUpdateTimerDelta(&pKernelGsp->logDecode, pTmr->sysTimerOffsetNs);
+         }
+ 
++        // surface-hib: debug, hibernate resume only
++        if (bootMode == KGSP_BOOT_MODE_SR_RESUME)
++        {
++            _surfaceHibDumpSr(pGpu, pKernelGsp, "pre-resume");
++            if (pGpu->pGpuArch->bGpuArchIsZeroFb)
++            {
++                _surfaceHibProbeWpr(pKernelGsp, "wpr pre-resume");
++                if (surface_hib_bootmode == 1)
++                {
++                    bootMode = KGSP_BOOT_MODE_SR_WITH_WPR_IN_SYSMEM;
++                    NV_PRINTF(LEVEL_ERROR, "surface-hib: hibernate resume: booting GSP as SR_WITH_WPR_IN_SYSMEM (bootmode=1)\n");
++                }
++            }
++        }
++
+         status = kgspPrepareForBootstrap_HAL(pGpu, pKernelGsp, bootMode);
+         if (status != NV_OK)
+         {
+@@ -274,6 +416,22 @@
+         }
+ 
+         status = kgspBootstrap_HAL(pGpu, pKernelGsp, bootMode);
++        if ((status != NV_OK) && (bootMode == KGSP_BOOT_MODE_SR_RESUME) &&
++            (surface_hib_bootmode == 2) && pGpu->pGpuArch->bGpuArchIsZeroFb)
++        {
++            NV_STATUS fbStatus;
++            NV_PRINTF(LEVEL_ERROR, "surface-hib: SR_RESUME boot failed (0x%x), fallback: SR_WITH_WPR_IN_SYSMEM\n", status);
++            _surfaceHibProbeWpr(pKernelGsp, "wpr pre-fallback");
++            bootMode = KGSP_BOOT_MODE_SR_WITH_WPR_IN_SYSMEM;
++            fbStatus = kgspPrepareForBootstrap_HAL(pGpu, pKernelGsp, bootMode);
++            NV_PRINTF(LEVEL_ERROR, "surface-hib: fallback prepare status=0x%x\n", fbStatus);
++            if (fbStatus == NV_OK)
++            {
++                fbStatus = kgspBootstrap_HAL(pGpu, pKernelGsp, bootMode);
++                NV_PRINTF(LEVEL_ERROR, "surface-hib: fallback bootstrap status=0x%x\n", fbStatus);
++            }
++            status = fbStatus;
++        }
+         if (status != NV_OK)
+         {
+             NV_PRINTF(LEVEL_ERROR, "GSP boot failed at resume (bootMode 0x%x): 0x%x\n", bootMode, status);
+
+--- a/src/nvidia/src/kernel/gpu/gsp/arch/hopper/kernel_gsp_gh100.c	2026-09-09 14:55:37.000000000 -0400
++++ b/src/nvidia/src/kernel/gpu/gsp/arch/hopper/kernel_gsp_gh100.c	2026-12-04 13:10:04.159374768 -0500
+@@ -930,6 +930,31 @@
+  * @return NV_OK if GSP-RM RISCV boot was successful.
+  *         Appropriate NV_ERR_xxx value otherwise.
+  */
++/* surface-hib: debug dump of GSP/SEC2/WPR state around hibernate SR */
++void kgspSurfaceHibDump(OBJGPU *pGpu, KernelGsp *pKernelGsp, const char *tag);
++void
++kgspSurfaceHibDump
++(
++    OBJGPU    *pGpu,
++    KernelGsp *pKernelGsp,
++    const char *tag
++)
++{
++    KernelFalcon *pKernelFalcon = staticCast(pKernelGsp, KernelFalcon);
++    KernelSec2   *pKernelSec2 = GPU_GET_KERNEL_SEC2(pGpu);
++
++    NV_PRINTF(LEVEL_ERROR, "surface-hib: [%s] wpr2Up=%d fmcErr=0x%x mbox0=0x%x mbox1=0x%x riscvActive=%d\n",
++              tag, (int)kgspIsWpr2Up_HAL(pGpu, pKernelGsp),
++              gpuGetGspFmcErrorCode_HAL(pGpu),
++              kflcnRegRead_HAL(pGpu, pKernelFalcon, NV_PFALCON_FALCON_MAILBOX0),
++              kflcnRegRead_HAL(pGpu, pKernelFalcon, NV_PFALCON_FALCON_MAILBOX1),
++              (int)kflcnIsRiscvActive_HAL(pGpu, pKernelFalcon));
++    if (pKernelSec2 != NULL)
++    {
++        ksec2DumpDebugState_HAL(pGpu, pKernelSec2);
++    }
++}
++
+ NV_STATUS
+ kgspBootstrap_GH100
+ (
+@@ -944,6 +969,12 @@
+     NV_STATUS     status = NV_OK;
+     NvU32         mailbox0;
+ 
++    if (bootMode == KGSP_BOOT_MODE_SR_RESUME)
++    {
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: kgspBootstrap bootMode=0x%x\n", bootMode);
++        kgspSurfaceHibDump(pGpu, pKernelGsp, "pre-boot");
++    }
++
+     // Reset the GSP-FMC error code register to prevent reporting stale data
+     gpuResetGspFmcErrorCode_HAL(pGpu);
+ 
+@@ -1041,6 +1072,10 @@
+             kfspDumpDebugState_HAL(pGpu, pKernelFsp);
+         }
+ 
++        if (bootMode == KGSP_BOOT_MODE_SR_RESUME)
++        {
++            kgspSurfaceHibDump(pGpu, pKernelGsp, "lockdown-timeout");
++        }
+         NV_PRINTF(LEVEL_ERROR, "NV_PGSP_FALCON_MAILBOX0 = 0x%x\n",
+                   kflcnRegRead_HAL(pGpu, pKernelFalcon, NV_PFALCON_FALCON_MAILBOX0));
+         NV_PRINTF(LEVEL_ERROR, "NV_PGSP_FALCON_MAILBOX1 = 0x%x\n",
+
+--- a/src/nvidia/src/kernel/gpu/gsp/arch/turing/kernel_gsp_tu102.c	2026-09-09 14:55:37.000000000 -0400
++++ b/src/nvidia/src/kernel/gpu/gsp/arch/turing/kernel_gsp_tu102.c	2026-12-04 12:43:50.270401471 -0500
+@@ -1157,6 +1157,14 @@
+ 
+     gspfwSRMeta.sysmemAddrOfSuspendResumeData = memdescGetPhysAddr(pKernelGsp->pSRRadix3Descriptor, AT_GPU, 0);
+ 
++    NV_PRINTF(LEVEL_ERROR, "surface-hib: SR meta: nonWprHeap off=0x%llx size=0x%llx frts off=0x%llx size=0x%llx vga=0x%llx -> srDataSize=0x%llx radix3@0x%llx (memdesc size 0x%llx) flags=0x%x\n",
++              (NvU64)pKernelGsp->srRegionsInfo.nonWprHeapOffset, (NvU64)pKernelGsp->srRegionsInfo.nonWprHeapSize,
++              (NvU64)pKernelGsp->srRegionsInfo.frtsOffset, (NvU64)pKernelGsp->srRegionsInfo.frtsSize,
++              (NvU64)pKernelGsp->srRegionsInfo.vgaWorkspaceSize,
++              (NvU64)gspfwSRMeta.sizeOfSuspendResumeData,
++              (NvU64)gspfwSRMeta.sysmemAddrOfSuspendResumeData,
++              (NvU64)memdescGetSize(pKernelGsp->pSRRadix3Descriptor), (NvU32)gspfwSRMeta.flags);
++
+     // Create SR Metadata Area
+     NV_ASSERT_OK_OR_GOTO(nvStatus,
+                          memdescCreate(&pKernelGsp->pSRMetaDescriptor,
+
+--- a/src/nvidia/src/kernel/gpu/mem_mgr/mem_mgr_pwr_mgmt.c	2026-09-09 14:55:37.000000000 -0400
++++ b/src/nvidia/src/kernel/gpu/mem_mgr/mem_mgr_pwr_mgmt.c	2026-12-04 13:46:13.717437513 -0500
+@@ -34,9 +34,121 @@
+ #include "nvos.h"
+ #include "class/cl003e.h"
+ 
++extern int surface_hib_fbsr; /* surface-hib: nv.c module param */
++/* surface-hib: carveout regions reported by GSP-RM, consumed by nv.c (carveout save/restore) */
++extern unsigned long long surface_hib_co_base[8];
++extern unsigned long long surface_hib_co_size[8];
++extern unsigned int       surface_hib_co_type[8];
++extern unsigned int       surface_hib_co_count;
++
+ static NV_STATUS _memmgrWalkHeap(OBJGPU *pGpu, MemoryManager *pMemoryManager, OBJFBSR *pFbsr);
+ static NV_STATUS _memmgrAllocFbsrReservedRanges(OBJGPU *pGpu, MemoryManager *pMemoryManager);
+ 
++extern int surface_hib_fbsr_mb; /* surface-hib: nv.c module param: MiB of sysmem handed to GSP in FBSR_INIT (0 = no hSysMem) */
++
++/*
++ * surface-hib: FBSR_INIT for the zero-FB hibernate path.
++ * iter25 result: with hSysMem = NULL (GB10B SC7 form) the GB20B GSP-RM answers
++ * NV_ERR_OBJECT_NOT_FOUND, i.e. it runs the dGPU handler, which looks up the
++ * sysmem memlist object (pMemoryManager->hGspHeapSysMemHandle on dGPUs).
++ * So hand it one, like _memmgrAllocFbsrReservedRanges does. Several sizes are
++ * tried in one suspend so one boot gives more than one data point.
++ */
++static NV_STATUS
++_surfaceHibFbsrInit
++(
++    OBJGPU        *pGpu,
++    MemoryManager *pMemoryManager
++)
++{
++    KernelGsp *pKernelGsp   = GPU_GET_KERNEL_GSP(pGpu);
++    RM_API    *pRmApi       = rmapiGetInterface(RMAPI_GPU_LOCK_INTERNAL);
++    RM_API    *pPhysRmApi   = GPU_GET_PHYSICAL_RMAPI(pGpu);
++    NvU64      sizesMb[4];
++    NvU32      n = 0, i;
++    NV_STATUS  status = NV_ERR_NOT_SUPPORTED;
++
++    if (surface_hib_fbsr_mb > 0)
++    {
++        sizesMb[n++] = (NvU64)surface_hib_fbsr_mb;
++        sizesMb[n++] = (NvU64)surface_hib_fbsr_mb * 8;
++        sizesMb[n++] = (NvU64)surface_hib_fbsr_mb * 32;
++    }
++    sizesMb[n++] = 0; // last: the GB10B form (no hSysMem)
++
++    for (i = 0; i < n; i++)
++    {
++        NV2080_CTRL_INTERNAL_FBSR_INIT_PARAMS params;
++        NV_STATUS allocStatus = NV_OK;
++
++        if (pMemoryManager->hGspHeapSysMemHandle != NV01_NULL_OBJECT)
++        {
++            pRmApi->Free(pRmApi, pMemoryManager->hClient, pMemoryManager->hGspHeapSysMemHandle);
++            pMemoryManager->hGspHeapSysMemHandle = NV01_NULL_OBJECT;
++        }
++
++        if (sizesMb[i] != 0)
++        {
++            NV_MEMORY_ALLOCATION_PARAMS memAllocParams;
++
++            portMemSet(&memAllocParams, 0, sizeof(memAllocParams));
++            memAllocParams.owner = HEAP_OWNER_RM_CLIENT_GENERIC;
++            memAllocParams.type  = NVOS32_TYPE_IMAGE;
++            memAllocParams.size  = sizesMb[i] << 20;
++            memAllocParams.attr  = DRF_DEF(OS32, _ATTR, _LOCATION,  _PCI) |
++                                   DRF_DEF(OS32, _ATTR, _COHERENCY, _UNCACHED);
++            memAllocParams.attr2 = DRF_DEF(OS32, _ATTR2, _REGISTER_MEMDESC_TO_PHYS_RM, _TRUE);
++
++            allocStatus = pRmApi->Alloc(pRmApi,
++                                        pMemoryManager->hClient,
++                                        pMemoryManager->hDevice,
++                                        &pMemoryManager->hGspHeapSysMemHandle,
++                                        NV01_MEMORY_SYSTEM,
++                                        &memAllocParams,
++                                        sizeof(memAllocParams));
++            if (allocStatus != NV_OK)
++            {
++                pMemoryManager->hGspHeapSysMemHandle = NV01_NULL_OBJECT;
++                NV_PRINTF(LEVEL_ERROR, "surface-hib: FBSR sysmem alloc %llu MiB failed: 0x%x\n",
++                          sizesMb[i], allocStatus);
++                status = allocStatus;
++                continue;
++            }
++        }
++
++        portMemSet(&params, 0, sizeof(params));
++        params.hClient             = pMemoryManager->hClient;
++        params.hSysMem             = pMemoryManager->hGspHeapSysMemHandle;
++        params.bEnteringGcoffState = NV_FALSE;
++        params.sysmemAddrOfSuspendResumeData =
++            memdescGetPhysAddr(pKernelGsp->pSRMetaDescriptor, AT_GPU, 0);
++
++        status = pPhysRmApi->Control(pPhysRmApi,
++                                     pGpu->hInternalClient,
++                                     pGpu->hInternalSubdevice,
++                                     NV2080_CTRL_CMD_INTERNAL_FBSR_INIT,
++                                     &params,
++                                     sizeof(params));
++
++        NV_PRINTF(LEVEL_ERROR,
++                  "surface-hib: zero-FB FBSR_INIT try %u: hClient=0x%x hSysMem=0x%x (%llu MiB) SR meta @0x%llx status=0x%x\n",
++                  i, params.hClient, params.hSysMem, sizesMb[i],
++                  (NvU64)params.sysmemAddrOfSuspendResumeData, status);
++
++        if (status == NV_OK)
++        {
++            return NV_OK;
++        }
++    }
++
++    if (pMemoryManager->hGspHeapSysMemHandle != NV01_NULL_OBJECT)
++    {
++        pRmApi->Free(pRmApi, pMemoryManager->hClient, pMemoryManager->hGspHeapSysMemHandle);
++        pMemoryManager->hGspHeapSysMemHandle = NV01_NULL_OBJECT;
++    }
++    return status;
++}
++
+ /*!
+  * Save video memory
+  */
+@@ -62,6 +174,66 @@
+             NV_PRINTF(LEVEL_INFO, "Init SC7 SR\n");
+             return (memmgrSc7SrInitGsp_HAL(pGpu, pMemoryManager));
+         }
++
++        //
++        // surface-hib: GB20B (N1X) is zero-FB with a firmware-preinitialized
++        // WPR but is not flagged SC7_SUPPORTED, so for hibernate
++        // (KGSP_UNLOAD_MODE_SR_SUSPEND) RM prepares the SR meta/radix3 buffer
++        // but never tells GSP-RM where it is (FBSR_INIT is skipped for zero-FB).
++        // GSP then unloads without saving WPR2 and SR_RESUME can never release
++        // lockdown. Do what the GB10B SC7 path does: send FBSR_INIT with the
++        // SR meta address. pSRMetaDescriptor is only non-NULL in SR_SUSPEND mode.
++        //
++        if (IS_GSP_CLIENT(pGpu) && pGpu->pGpuArch->bGpuArchIsZeroFb && (surface_hib_fbsr != 0))
++        {
++            KernelGsp *pKernelGsp = GPU_GET_KERNEL_GSP(pGpu);
++
++            if ((pKernelGsp != NULL) && (pKernelGsp->pSRMetaDescriptor != NULL))
++            {
++                NV_STATUS srStatus;
++                NV2080_CTRL_FB_GET_CARVEOUT_REGION_INFO_PARAMS coParams;
++                NvU32 coIdx;
++
++                //
++                // The display carveouts GSP-RM knows about (0=DISPLAY_FRM, 1=DISPLAY_FRM_RESERVED,
++                // 2=UEFI). They are outside System RAM, so the OS layer saves/restores them
++                // around a hibernate itself (nv.c, surface_hib_carve).
++                //
++                surface_hib_co_count = 0;
++                portMemSet(&coParams, 0, sizeof(coParams));
++                if (memmgrGetCarveoutRegionInfo(pGpu, pMemoryManager, &coParams) == NV_OK)
++                {
++                    for (coIdx = 0; (coIdx < coParams.numCarveoutRegions) &&
++                                    (coIdx < NV2080_CTRL_FB_GET_CARVEOUT_REGION_INFO_MAX_ENTRIES) &&
++                                    (coIdx < 8); coIdx++)
++                    {
++                        NV_PRINTF(LEVEL_ERROR, "surface-hib: carveout[%u] type=%u base=0x%llx size=0x%llx\n",
++                                  coIdx, (NvU32)coParams.carveoutRegion[coIdx].carveoutType,
++                                  coParams.carveoutRegion[coIdx].base,
++                                  coParams.carveoutRegion[coIdx].size);
++                        surface_hib_co_base[coIdx] = coParams.carveoutRegion[coIdx].base;
++                        surface_hib_co_size[coIdx] = coParams.carveoutRegion[coIdx].size;
++                        surface_hib_co_type[coIdx] = (NvU32)coParams.carveoutRegion[coIdx].carveoutType;
++                        surface_hib_co_count = coIdx + 1;
++                    }
++                }
++                else
++                {
++                    NV_PRINTF(LEVEL_ERROR, "surface-hib: carveout region query failed\n");
++                }
++
++                srStatus = _surfaceHibFbsrInit(pGpu, pMemoryManager);
++
++                NV_PRINTF(LEVEL_ERROR,
++                          "surface-hib: zero-FB FBSR_INIT sent (SR meta @0x%llx) status=0x%x\n",
++                          (NvU64)memdescGetPhysAddr(pKernelGsp->pSRMetaDescriptor, AT_GPU, 0),
++                          srStatus);
++                if (surface_hib_fbsr == 1)
++                {
++                    return srStatus;
++                }
++            }
++        }
+         return NV_OK;
+     }
+ 
+@@ -243,6 +415,13 @@
+     if (pGpu->pGpuArch->bGpuArchIsZeroFb ||
+         pGpu->getProperty(pGpu, PDB_PROP_GPU_BROKEN_FB))
+     {
++        // surface-hib: release the sysmem handed to GSP by the zero-FB FBSR_INIT
++        if (pMemoryManager->hGspHeapSysMemHandle != NV01_NULL_OBJECT)
++        {
++            pRmApi->Free(pRmApi, pMemoryManager->hClient, pMemoryManager->hGspHeapSysMemHandle);
++            pMemoryManager->hGspHeapSysMemHandle = NV01_NULL_OBJECT;
++            NV_PRINTF(LEVEL_ERROR, "surface-hib: zero-FB FBSR sysmem released after resume\n");
++        }
+         return NV_OK;
+     }
+ 

@@ -1,0 +1,227 @@
+--- a/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
++++ b/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
+@@ -35,6 +35,7 @@
+ #include "kernel/gpu/fifo/kernel_channel.h"
+ #include "kernel/gpu/fifo/kernel_channel_group.h" // surface-hib iter64
+ #include "kernel/gpu/fifo/kernel_channel_group_api.h"
++#include "kernel/gpu/gr/kernel_graphics_context.h" // surface-hib iter68
+ #include "kernel/gpu/fifo/kernel_fifo.h"
+ #include "kernel/gpu/gsp/gsp_trace_rats_macro.h"
+ #include "kernel/gpu/intr/engine_idx.h"
+@@ -5813,6 +5814,155 @@
+     return pMemDesc;
+ }
+ 
++/*
++ * surface-hib (iter68): the replayed context allocs/promotes make the fresh
++ * GSP-RM write its golden image into every GR context buffer (hibsess67a:
++ * Xid 13 INSTR_RAM_ACCESS_OUT_OF_BOUNDS on the first 3D channel that ran).
++ * The buffers are system RAM and came back with the image, so keep a full
++ * copy of each per-context buffer before the replay and write it back after.
++ * chanstate: 1 = restore RAMFC/USERD + ctx buffers, 2 = log only,
++ * 3 = restore RAMFC/USERD only (iter64-66 behaviour).
++ */
++#define SH_CTX_MAX       256
++#define SH_CTX_COPY_MAX  (8ULL << 20)
++
++typedef struct
++{
++    MEMORY_DESCRIPTOR *pMemDesc;
++    NvU64  size, sum;
++    NvU8  *pCopy;
++    NvU32  chid;
++    const char *kind;
++} SH_CTXBUF;
++
++static SH_CTXBUF s_shCtx[SH_CTX_MAX];
++static NvU32     s_shCtxN;
++
++static void _surfaceHibCtxAdd(OBJGPU *pGpu, MEMORY_DESCRIPTOR *pMemDesc, NvU32 chid, const char *kind)
++{
++    SH_CTXBUF *b;
++    NvU64 *p;
++    NvU64 i, sum = 0;
++    NvU32 k;
++
++    if ((pMemDesc == NULL) || (s_shCtxN >= SH_CTX_MAX))
++        return;
++    for (k = 0; k < s_shCtxN; k++)
++        if (s_shCtx[k].pMemDesc == pMemDesc)
++            return;
++    b = &s_shCtx[s_shCtxN];
++    portMemSet(b, 0, sizeof(*b));
++    b->pMemDesc = pMemDesc;
++    b->size = memdescGetSize(pMemDesc);
++    b->chid = chid;
++    b->kind = kind;
++    if (b->size == 0)
++        return;
++    p = (NvU64 *)memdescMapInternal(pGpu, pMemDesc, TRANSFER_FLAGS_NONE);
++    if (p == NULL)
++    {
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: ctxbuf: ch %u %s size 0x%llx: map failed\n", chid, kind, b->size);
++        return;
++    }
++    for (i = 0; i < b->size / 8; i++)
++        sum = (sum << 1 | sum >> 63) ^ p[i];
++    b->sum = sum;
++    if (b->size <= SH_CTX_COPY_MAX)
++    {
++        b->pCopy = portMemAllocNonPaged(b->size);
++        if (b->pCopy != NULL)
++            portMemCopy(b->pCopy, b->size, p, b->size);
++    }
++    memdescUnmapInternal(pGpu, pMemDesc, TRANSFER_FLAGS_NONE);
++    s_shCtxN++;
++}
++
++static void _surfaceHibCtxSave(OBJGPU *pGpu, KernelChannel *pKc)
++{
++    KernelGraphicsContext *pKgrctx = NULL;
++    KernelGraphicsContextUnicast *pU = NULL;
++    NvBool bHas = (pKc->hKernelGraphicsContext != NV01_NULL_OBJECT) ||
++                  ((pKc->pKernelChannelGroupApi != NULL) &&
++                   (pKc->pKernelChannelGroupApi->hKernelGraphicsContext != NV01_NULL_OBJECT));
++
++    if (!bHas || (kgrctxFromKernelChannel(pKc, &pKgrctx) != NV_OK) || (pKgrctx == NULL) ||
++        (pKgrctx->pShared == NULL) || (kgrctxGetUnicast(pGpu, pKgrctx, &pU) != NV_OK) || (pU == NULL))
++        return;
++    _surfaceHibCtxAdd(pGpu, pU->pMainCtxBuffer, pKc->ChID, "main");
++    _surfaceHibCtxAdd(pGpu, pU->ctxPatchBuffer.pMemDesc, pKc->ChID, "patch");
++    _surfaceHibCtxAdd(pGpu, pU->pmCtxswBuffer.pMemDesc, pKc->ChID, "pm");
++    _surfaceHibCtxAdd(pGpu, pU->zcullCtxswBuffer.pMemDesc, pKc->ChID, "zcull");
++    _surfaceHibCtxAdd(pGpu, pU->preemptCtxswBuffer.pMemDesc, pKc->ChID, "preempt");
++    _surfaceHibCtxAdd(pGpu, pU->spillCtxswBuffer.pMemDesc, pKc->ChID, "spill");
++    _surfaceHibCtxAdd(pGpu, pU->betaCBCtxswBuffer.pMemDesc, pKc->ChID, "betacb");
++    _surfaceHibCtxAdd(pGpu, pU->pagepoolCtxswBuffer.pMemDesc, pKc->ChID, "pagepool");
++    _surfaceHibCtxAdd(pGpu, pU->rtvCbCtxswBuffer.pMemDesc, pKc->ChID, "rtvcb");
++    _surfaceHibCtxAdd(pGpu, pU->setupCtxswBuffer.pMemDesc, pKc->ChID, "setup");
++}
++
++static void _surfaceHibCtxRestore(OBJGPU *pGpu)
++{
++    NvU32 k, nChanged = 0, nWritten = 0, nNoCopy = 0, nDetail = 0;
++    NvU64 bytes = 0;
++
++    for (k = 0; k < s_shCtxN; k++)
++    {
++        SH_CTXBUF *b = &s_shCtx[k];
++        NvU64 *p = (NvU64 *)memdescMapInternal(pGpu, b->pMemDesc, TRANSFER_FLAGS_NONE);
++        NvU64 i, sum = 0, nDiff = 0, first = ~0ULL, last = 0;
++        NvBool bWrote = NV_FALSE;
++
++        if (p == NULL)
++        {
++            NV_PRINTF(LEVEL_ERROR, "surface-hib: ctxbuf: ch %u %s: map failed at restore\n", b->chid, b->kind);
++            if (b->pCopy != NULL) portMemFree(b->pCopy);
++            continue;
++        }
++        for (i = 0; i < b->size / 8; i++)
++            sum = (sum << 1 | sum >> 63) ^ p[i];
++        if (sum != b->sum)
++        {
++            nChanged++;
++            if (b->pCopy != NULL)
++            {
++                NvU32 *s = (NvU32 *)b->pCopy, *f = (NvU32 *)p;
++                NvU32 nPr = 0;
++                for (i = 0; i < b->size / 4; i++)
++                    if (s[i] != f[i])
++                    {
++                        if ((nDetail < 8) && (nPr < 16))
++                        {
++                            NV_PRINTF(LEVEL_ERROR, "surface-hib: ctxbuf: ch %u %s word 0x%llx saved %08x fresh %08x\n",
++                                      b->chid, b->kind, i, s[i], f[i]);
++                            nPr++;
++                        }
++                        nDiff++; if (first == ~0ULL) first = i; last = i;
++                    }
++                if (nPr != 0) nDetail++;
++                if (surface_hib_chanstate == 1)
++                {
++                    portMemCopy(p, b->size, b->pCopy, b->size);
++                    bWrote = NV_TRUE; nWritten++; bytes += b->size;
++                }
++            }
++            else
++            {
++                nNoCopy++;
++            }
++        }
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: ctxbuf: ch %u %s size 0x%llx sum %llx->%llx %s diffWords %llu (0x%llx..0x%llx)%s%s\n",
++                  b->chid, b->kind, b->size, b->sum, sum, (sum == b->sum) ? "same" : "CHANGED",
++                  nDiff, (first == ~0ULL) ? 0 : first, last,
++                  bWrote ? " WRITTEN BACK" : "", (b->pCopy == NULL) ? " (no copy)" : "");
++        memdescUnmapInternal(pGpu, b->pMemDesc, TRANSFER_FLAGS_NONE);
++        if (b->pCopy != NULL) portMemFree(b->pCopy);
++        b->pCopy = NULL;
++    }
++    NV_PRINTF(LEVEL_ERROR, "surface-hib: ctxbuf: %u buffers, changed %u, written back %u (%llu KiB), changed without copy %u (mode %d)\n",
++              s_shCtxN, nChanged, nWritten, bytes >> 10, nNoCopy, surface_hib_chanstate);
++    s_shCtxN = 0;
++}
++
+ static NvU32 _surfaceHibChram(OBJGPU *pGpu, KernelChannel *pKc, NvU32 *pRunlist)
+ {
+     KernelFifo *pKernelFifo = GPU_GET_KERNEL_FIFO(pGpu);
+@@ -5857,6 +6007,7 @@
+     NvU32 nRamfc = 0, nUserd = 0, nCtx = 0;
+ 
+     s_shChanN = 0;
++    s_shCtxN = 0;
+     if ((surface_hib_chanstate == 0) || (pKernelFifo == NULL))
+         return;
+     if (s_shChan == NULL)
+@@ -5879,11 +6030,13 @@
+         {
+             c->bCtx = 1;
+             c->ctxSum = _surfaceHibSum(pGpu, pCtx, &c->ctxSize);
++            _surfaceHibCtxAdd(pGpu, pCtx, pKc->ChID, "eng");
+         }
++        _surfaceHibCtxSave(pGpu, pKc);
+         nRamfc += c->bRamfc; nUserd += c->bUserd; nCtx += c->bCtx;
+     }
+-    NV_PRINTF(LEVEL_ERROR, "surface-hib: chanstate: saved %u channels (ramfc %u, userd %u, engine ctx sums %u), mode %d\n",
+-              s_shChanN, nRamfc, nUserd, nCtx, surface_hib_chanstate);
++    NV_PRINTF(LEVEL_ERROR, "surface-hib: chanstate: saved %u channels (ramfc %u, userd %u, engine ctx sums %u, ctx buffers %u), mode %d\n",
++              s_shChanN, nRamfc, nUserd, nCtx, s_shCtxN, surface_hib_chanstate);
+ }
+ 
+ static void _surfaceHibChanRestore(OBJGPU *pGpu)
+@@ -5912,7 +6065,7 @@
+                     dR++; if (firstR == 0xffff) firstR = k;
+                 }
+             rNow0 = now[0]; rNow5 = now[5];
+-            if ((dR != 0) && (surface_hib_chanstate == 1) &&
++            if ((dR != 0) && ((surface_hib_chanstate == 1) || (surface_hib_chanstate == 3)) &&
+                 _surfaceHibCopy(pGpu, pKc->pFifoHalData[0]->pInstanceBlockDesc, c->ramfc, NV_TRUE))
+                 nR++;
+         }
+@@ -5921,7 +6074,7 @@
+             for (k = 0; k < SH_CHAN_BYTES / 4; k++)
+                 if (now[k] != c->userd[k]) { dU++; if (firstU == 0xffff) firstU = k; }
+             uNow34 = now[34]; uNow35 = now[35];
+-            if ((dU != 0) && (surface_hib_chanstate == 1) &&
++            if ((dU != 0) && ((surface_hib_chanstate == 1) || (surface_hib_chanstate == 3)) &&
+                 _surfaceHibCopy(pGpu, pKc->pUserdSubDeviceMemDesc[0], c->userd, NV_TRUE))
+                 nU++;
+         }
+@@ -5936,6 +6089,7 @@
+     }
+     NV_PRINTF(LEVEL_ERROR, "surface-hib: chanstate: %u channels, RAMFC written back %u, USERD written back %u (mode %d)\n",
+               s_shChanN, nR, nU, surface_hib_chanstate);
++    _surfaceHibCtxRestore(pGpu);
+     s_shChanN = 0;
+ }
+ 
+--- a/kernel-open/nvidia/nv.c
++++ b/kernel-open/nvidia/nv.c
+@@ -5626,7 +5626,7 @@
+ MODULE_PARM_DESC(surface_hib_fifotoggle, "surface-hib: cold state load: 0=skip the FIFO scheduling toggle (iter64), 1=send it");
+ int surface_hib_chanstate = 1;
+ module_param(surface_hib_chanstate, int, 0644);
+-MODULE_PARM_DESC(surface_hib_chanstate, "surface-hib: channel RAMFC/USERD around the RPC replay: 0=off, 1=save before and write back after, 2=compare and log only");
++MODULE_PARM_DESC(surface_hib_chanstate, "surface-hib: channel RAMFC/USERD + GR ctx buffers around the RPC replay: 0=off, 1=save before and write back after, 2=compare and log only, 3=RAMFC/USERD only");
+ int surface_hib_bootmode = 0;
+ module_param(surface_hib_bootmode, int, 0644);
+ MODULE_PARM_DESC(surface_hib_bootmode, "surface-hib: GSP boot mode on hibernate resume: 0=SR_RESUME (vendor), 1=WPR-in-sysmem, 2=SR_RESUME then WPR-in-sysmem fallback, 4=boot GSP as NORMAL with normal args then GSP_INIT (cold-normal), 3=after a non-NORMAL boot send GSP_INIT (cold GSP-RM) instead of waiting for RESUME_DONE");

@@ -1,0 +1,119 @@
+--- drivers/irqchip/irq-gic-v3-its.c.bak-hib4	2026-12-04 17:10:56.873509467 -0500
++++ drivers/irqchip/irq-gic-v3-its.c	2026-12-04 17:11:04.600758871 -0500
+@@ -5029,6 +5029,84 @@
+ 	return err;
+ }
+ 
++/*
++ * surface-hib (hib5): after a hibernation restore the ITS and the
++ * redistributors were last programmed by the boot (loader) kernel. The
++ * tables in memory are ours again, but whatever the hardware caches
++ * (DeviceID -> ITT, EventID -> LPI, LPI configuration) is still the boot
++ * kernel's. Symptom on the Surface N1X: NVMe/rtsx MSIs lost after resume
++ * ("completion polled"). Replay every device and event mapping.
++ * its_hib_remap=0 on the command line turns this off.
++ */
++static int its_hib_remap = 1;
++static int __init its_hib_remap_setup(char *s)
++{
++	return kstrtoint(s, 0, &its_hib_remap) == 0;
++}
++__setup("its_hib_remap=", its_hib_remap_setup);
++
++#ifdef CONFIG_HIBERNATION
++extern int in_suspend;
++#else
++#define in_suspend 1
++#endif
++
++static struct its_collection *its_build_mapti_nosync_cmd(struct its_node *its,
++							 struct its_cmd_block *cmd,
++							 struct its_cmd_desc *desc)
++{
++	its_build_mapti_cmd(its, cmd, desc);
++	return NULL;	/* the target CPU may be offline: no SYNC */
++}
++
++static void its_hib_replay(struct its_node *its)
++{
++	struct its_device *dev;
++	struct irq_desc *desc;
++	unsigned int irq, ndev = 0, nev = 0, ninv = 0, nskip = 0;
++	int cpu = smp_processor_id();
++
++	list_for_each_entry(dev, &its->its_device_list, entry) {
++		if (dev->event_map.vm) {
++			nskip++;
++			continue;
++		}
++		its_send_mapd(dev, 0);
++		memset(dev->itt, 0, dev->itt_sz);
++		gic_flush_dcache_to_poc(dev->itt, dev->itt_sz);
++		its_send_mapd(dev, 1);
++		ndev++;
++	}
++
++	for_each_irq_desc(irq, desc) {
++		struct irq_data *d = irq_desc_get_irq_data(desc);
++		struct its_cmd_desc cd;
++		u32 event;
++
++		if (!irqd_is_activated(d))
++			continue;
++		while (d && d->chip != &its_irq_chip)
++			d = d->parent_data;
++		if (!d)
++			continue;
++		dev = irq_data_get_irq_chip_data(d);
++		if (!dev || dev->its != its || dev->event_map.vm)
++			continue;
++		event = its_get_event_id(d);
++		cd.its_mapti_cmd.dev = dev;
++		cd.its_mapti_cmd.phys_id = d->hwirq;
++		cd.its_mapti_cmd.event_id = event;
++		its_send_single_command(its, its_build_mapti_nosync_cmd, &cd);
++		nev++;
++		if (dev->event_map.col_map[event] == cpu) {
++			its_send_inv(dev, event);
++			ninv++;
++		}
++	}
++	pr_info("ITS@%pa: surface-hib: replayed %u devices, %u events (%u inv on CPU%d), skipped %u vm devices\n",
++		&its->phys_base, ndev, nev, ninv, cpu, nskip);
++}
++
+ static void its_restore_enable(void *data)
+ {
+ 	struct its_node *its;
+@@ -5050,6 +5128,17 @@
+ 		 * Firmware resuming with the ITS enabled is terminally broken.
+ 		 */
+ 		WARN_ON(readl_relaxed(base + GITS_CTLR) & GITS_CTLR_ENABLE);
++		pr_info("ITS@%pa: surface-hib: resume in_suspend=%d: CTLR=%08x CBASER=%llx (ours %llx) CREADR=%llx CWRITER=%llx BASER0=%llx (ours %llx) GICR_CTLR=%08x PROPBASER=%llx PENDBASER=%llx\n",
++			&its->phys_base, in_suspend, readl_relaxed(base + GITS_CTLR),
++			(unsigned long long)gits_read_cbaser(base + GITS_CBASER),
++			(unsigned long long)its->cbaser_save,
++			(unsigned long long)gic_read_typer(base + GITS_CREADR),
++			(unsigned long long)gic_read_typer(base + GITS_CWRITER),
++			(unsigned long long)gic_read_typer(base + GITS_BASER),
++			(unsigned long long)its->tables[0].val,
++			readl_relaxed(gic_data_rdist_rd_base() + GICR_CTLR),
++			(unsigned long long)gic_read_typer(gic_data_rdist_rd_base() + GICR_PROPBASER),
++			(unsigned long long)gic_read_typer(gic_data_rdist_rd_base() + GICR_PENDBASER));
+ 		ret = its_force_quiescent(base);
+ 		if (ret) {
+ 			pr_err("ITS@%pa: failed to quiesce on resume: %d\n",
+@@ -5083,8 +5172,12 @@
+ 		 * CID < HCC as specified in the GIC v3 Documentation.
+ 		 */
+ 		if (its->collections[smp_processor_id()].col_id <
+-		    GITS_TYPER_HCC(gic_read_typer(base + GITS_TYPER)))
++		    GITS_TYPER_HCC(gic_read_typer(base + GITS_TYPER)) ||
++		    (its_hib_remap && !in_suspend))
+ 			its_cpu_init_collection(its);
++
++		if (its_hib_remap && !in_suspend)
++			its_hib_replay(its);
+ 	}
+ 	raw_spin_unlock(&its_lock);
+ }

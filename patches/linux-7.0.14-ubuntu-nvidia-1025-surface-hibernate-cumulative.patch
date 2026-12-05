@@ -1,0 +1,742 @@
+diff -ruN a/drivers/iommu/arm/arm-smmu-v3/arm-smmu-v3.c b/drivers/iommu/arm/arm-smmu-v3/arm-smmu-v3.c
+--- a/drivers/iommu/arm/arm-smmu-v3/arm-smmu-v3.c
++++ b/drivers/iommu/arm/arm-smmu-v3/arm-smmu-v3.c
+@@ -4401,6 +4401,9 @@
+ 	}
+ }
+ 
++/* Set while arm_smmu_device_reset() runs from the hibernation restore path. */
++static bool arm_smmu_pm_restoring;
++
+ static int arm_smmu_setup_irqs(struct arm_smmu_device *smmu)
+ {
+ 	int ret, irq;
+@@ -4415,7 +4418,9 @@
+ 	}
+ 
+ 	irq = smmu->combined_irq;
+-	if (irq) {
++	if (arm_smmu_pm_restoring) {
++		/* handlers are still requested from probe; only re-enable below */
++	} else if (irq) {
+ 		/*
+ 		 * Cavium ThunderX2 implementation doesn't support unique irq
+ 		 * lines. Use a single irq line for all the SMMUv3 interrupts.
+@@ -4558,7 +4563,7 @@
+ 	 * errors would be visible. Ack everything prior to re-enabling the CMDQ
+ 	 * as a stale CMDQ_ERR would halt the CMDQ and new command will timeout.
+ 	 */
+-	if (is_kdump_kernel()) {
++	if (is_kdump_kernel() || arm_smmu_pm_restoring) {
+ 		u32 gerror = readl_relaxed(smmu->base + ARM_SMMU_GERROR);
+ 		u32 gerrorn = readl_relaxed(smmu->base + ARM_SMMU_GERRORN);
+ 
+@@ -5354,6 +5359,71 @@
+ 	arm_smmu_device_disable(smmu);
+ }
+ 
++#ifdef CONFIG_PM_SLEEP
++/*
++ * Hibernation support (surface-hib patch).
++ *
++ * On resume from hibernation a fresh "restore" kernel boots, probes the SMMUs
++ * and programs them with its own stream table and queues. It then jumps into
++ * the hibernated kernel, whose memory overwrites those tables. Without a
++ * restore callback the SMMU keeps walking the restore kernel's (now garbage)
++ * tables: CMD_SYNC timeouts, bogus events, and DMA from every device behind
++ * it fails (GPU FWSEC boot error 0x6, Wi-Fi firmware timeouts, ...).
++ *
++ * No freeze hook: issuing commands from freeze_noirq hung hibernation entry
++ * (hib2 test, 2026-12-03). restore_noirq resets the queues itself.
++ * restore_noirq: re-program the SMMU from our own (restored) structures.
++ */
++static void arm_smmu_pm_dump(struct arm_smmu_device *smmu, const char *when)
++{
++	dev_info(smmu->dev,
++		 "hib %s: CR0=%#x GERROR=%#x GERRORN=%#x STRTAB_BASE=%#llx (ours %#llx) CMDQ_BASE=%#llx (ours %#llx) CMDQ prod=%#x cons=%#x (ours %#x/%#x)\n",
++		 when,
++		 readl_relaxed(smmu->base + ARM_SMMU_CR0),
++		 readl_relaxed(smmu->base + ARM_SMMU_GERROR),
++		 readl_relaxed(smmu->base + ARM_SMMU_GERRORN),
++		 readq_relaxed(smmu->base + ARM_SMMU_STRTAB_BASE),
++		 (u64)((smmu->features & ARM_SMMU_FEAT_2_LVL_STRTAB) ?
++			smmu->strtab_cfg.l2.l1_dma : smmu->strtab_cfg.linear.ste_dma),
++		 readq_relaxed(smmu->base + ARM_SMMU_CMDQ_BASE),
++		 smmu->cmdq.q.q_base,
++		 readl_relaxed(smmu->cmdq.q.prod_reg),
++		 readl_relaxed(smmu->cmdq.q.cons_reg),
++		 smmu->cmdq.q.llq.prod, smmu->cmdq.q.llq.cons);
++}
++
++static int arm_smmu_pm_restore_noirq(struct device *dev)
++{
++	struct arm_smmu_device *smmu = dev_get_drvdata(dev);
++	int ret;
++
++	if (!smmu)
++		return 0;
++	arm_smmu_pm_dump(smmu, "restore-before");
++	/* hw queues are reprogrammed from llq: start them empty */
++	smmu->cmdq.q.llq.cons = smmu->cmdq.q.llq.prod & ~CMDQ_PROD_OWNED_FLAG;
++	smmu->cmdq.q.llq.prod = smmu->cmdq.q.llq.cons;
++	smmu->evtq.q.llq.prod = smmu->evtq.q.llq.cons;
++	smmu->priq.q.llq.prod = smmu->priq.q.llq.cons;
++
++	arm_smmu_pm_restoring = true;
++	ret = arm_smmu_device_reset(smmu);
++	arm_smmu_pm_restoring = false;
++
++	arm_smmu_pm_dump(smmu, "restore-after");
++	if (ret)
++		dev_err(smmu->dev, "hib restore: reset failed: %d\n", ret);
++	return ret;
++}
++
++static const struct dev_pm_ops arm_smmu_pm_ops = {
++	.restore_noirq	= arm_smmu_pm_restore_noirq,
++};
++#define ARM_SMMU_PM_OPS	(&arm_smmu_pm_ops)
++#else
++#define ARM_SMMU_PM_OPS	NULL
++#endif
++
+ static const struct of_device_id arm_smmu_of_match[] = {
+ 	{ .compatible = "arm,smmu-v3", },
+ 	{ },
+@@ -5371,6 +5441,7 @@
+ 		.name			= "arm-smmu-v3",
+ 		.of_match_table		= arm_smmu_of_match,
+ 		.suppress_bind_attrs	= true,
++		.pm			= ARM_SMMU_PM_OPS,
+ 	},
+ 	.probe	= arm_smmu_device_probe,
+ 	.remove = arm_smmu_device_remove,
+diff -ruN a/drivers/irqchip/irq-gic-v3-its.c b/drivers/irqchip/irq-gic-v3-its.c
+--- a/drivers/irqchip/irq-gic-v3-its.c
++++ b/drivers/irqchip/irq-gic-v3-its.c
+@@ -3150,6 +3150,158 @@
+ 	return val;
+ }
+ 
++/*
++ * surface-hib (hib6): after a hibernation restore every redistributor still
++ * has EnableLPIs set with the PROPBASER/PENDBASER of the boot (loader)
++ * kernel. Its early allocations do not always land on the same pages as
++ * ours (seen: 0x100540000 vs 0x100550000), and then no LPI is enabled as
++ * far as the hardware can tell: all MSIs are lost. Point the redistributor
++ * of this CPU at our tables again (needs GICR_CTLR.CES).
++ */
++static int its_hib_remap;
++
++static void its_hib_fix_rdist(const char *why)
++{
++	void __iomem *rbase = gic_data_rdist_rd_base();
++	struct page *pend_page = gic_data_rdist()->pend_page;
++	u64 prop, pend, val, tmp;
++	u32 ctlr;
++	int n;
++
++	if (!its_hib_remap || !pend_page ||
++	    (gic_data_rdist()->flags & RD_LOCAL_PENDTABLE_PREALLOCATED) ||
++	    (gic_rdists->flags & RDIST_FLAGS_RD_TABLES_PREALLOCATED))
++		return;
++
++	ctlr = readl_relaxed(rbase + GICR_CTLR);
++	prop = gicr_read_propbaser(rbase + GICR_PROPBASER);
++	pend = gicr_read_pendbaser(rbase + GICR_PENDBASER);
++	if ((ctlr & GICR_CTLR_ENABLE_LPIS) &&
++	    (prop & GENMASK_ULL(51, 12)) == gic_rdists->prop_table_pa &&
++	    (pend & GENMASK_ULL(51, 16)) == page_to_phys(pend_page))
++		return;
++
++	if (ctlr & GICR_CTLR_ENABLE_LPIS) {
++		writel_relaxed(ctlr & ~GICR_CTLR_ENABLE_LPIS, rbase + GICR_CTLR);
++		for (n = 0; n < 1000000; n++) {
++			if (!(readl_relaxed(rbase + GICR_CTLR) &
++			      (GICR_CTLR_RWP | GICR_CTLR_ENABLE_LPIS)))
++				break;
++			udelay(1);
++		}
++		if (readl_relaxed(rbase + GICR_CTLR) &
++		    (GICR_CTLR_RWP | GICR_CTLR_ENABLE_LPIS)) {
++			pr_err("GICv3: CPU%d: surface-hib: cannot disable LPIs (CTLR=%08x), tables stay PROPBASER=%llx PENDBASER=%llx\n",
++			       smp_processor_id(), readl_relaxed(rbase + GICR_CTLR),
++			       (unsigned long long)prop, (unsigned long long)pend);
++			return;
++		}
++	}
++
++	val = (gic_rdists->prop_table_pa |
++	       GICR_PROPBASER_InnerShareable |
++	       GICR_PROPBASER_RaWaWb |
++	       ((LPI_NRBITS - 1) & GICR_PROPBASER_IDBITS_MASK));
++	gicr_write_propbaser(val, rbase + GICR_PROPBASER);
++	tmp = gicr_read_propbaser(rbase + GICR_PROPBASER);
++	if (!rdists_support_shareable())
++		tmp &= ~GICR_PROPBASER_SHAREABILITY_MASK;
++	if (!(tmp & GICR_PROPBASER_SHAREABILITY_MASK)) {
++		val &= ~(GICR_PROPBASER_SHAREABILITY_MASK |
++			 GICR_PROPBASER_CACHEABILITY_MASK);
++		val |= GICR_PROPBASER_nC;
++		gicr_write_propbaser(val, rbase + GICR_PROPBASER);
++	}
++
++	/* pending state from before the hibernation is stale: start clean */
++	memset(page_address(pend_page), 0, LPI_PENDBASE_SZ);
++	gic_flush_dcache_to_poc(page_address(pend_page), LPI_PENDBASE_SZ);
++	val = (page_to_phys(pend_page) |
++	       GICR_PENDBASER_InnerShareable |
++	       GICR_PENDBASER_RaWaWb |
++	       GICR_PENDBASER_PTZ);
++	gicr_write_pendbaser(val, rbase + GICR_PENDBASER);
++	tmp = gicr_read_pendbaser(rbase + GICR_PENDBASER);
++	if (!rdists_support_shareable())
++		tmp &= ~GICR_PENDBASER_SHAREABILITY_MASK;
++	if (!(tmp & GICR_PENDBASER_SHAREABILITY_MASK)) {
++		val &= ~(GICR_PENDBASER_SHAREABILITY_MASK |
++			 GICR_PENDBASER_CACHEABILITY_MASK);
++		val |= GICR_PENDBASER_nC;
++		gicr_write_pendbaser(val, rbase + GICR_PENDBASER);
++	}
++
++	writel_relaxed(readl_relaxed(rbase + GICR_CTLR) | GICR_CTLR_ENABLE_LPIS,
++		       rbase + GICR_CTLR);
++	dsb(sy);
++	pr_info("GICv3: CPU%d: surface-hib: rdist LPI tables reprogrammed (%s): CTLR %08x -> %08x PROPBASER %llx -> %llx PENDBASER %llx -> %llx\n",
++		smp_processor_id(), why, ctlr, readl_relaxed(rbase + GICR_CTLR),
++		(unsigned long long)prop,
++		(unsigned long long)gicr_read_propbaser(rbase + GICR_PROPBASER),
++		(unsigned long long)pend,
++		(unsigned long long)gicr_read_pendbaser(rbase + GICR_PENDBASER));
++}
++
++/*
++ * surface-hib (hib7): GICR_PROPBASER is common to all redistributors here:
++ * a write is ignored while ANY redistributor still has EnableLPIs set
++ * (hibsess49a: PROPBASER kept the loader's value on all 20 CPUs, PENDBASER
++ * changed). So before the boot CPU reprograms its tables, clear EnableLPIs
++ * on every redistributor (the other CPUs are off at this point; each one
++ * reprograms and re-enables itself when it comes back online).
++ */
++static void its_hib_disable_all_rdists(void)
++{
++	void __iomem *rbase = gic_data_rdist_rd_base();
++	struct page *pend_page = gic_data_rdist()->pend_page;
++	u64 prop, pend;
++	u32 ctlr;
++	int cpu, n, done = 0, stuck = 0;
++
++	if (!its_hib_remap || !pend_page ||
++	    (gic_data_rdist()->flags & RD_LOCAL_PENDTABLE_PREALLOCATED) ||
++	    (gic_rdists->flags & RDIST_FLAGS_RD_TABLES_PREALLOCATED))
++		return;
++
++	ctlr = readl_relaxed(rbase + GICR_CTLR);
++	prop = gicr_read_propbaser(rbase + GICR_PROPBASER);
++	pend = gicr_read_pendbaser(rbase + GICR_PENDBASER);
++	if ((ctlr & GICR_CTLR_ENABLE_LPIS) &&
++	    (prop & GENMASK_ULL(51, 12)) == gic_rdists->prop_table_pa &&
++	    (pend & GENMASK_ULL(51, 16)) == page_to_phys(pend_page))
++		return;
++
++	for_each_possible_cpu(cpu) {
++		void __iomem *rb = gic_data_rdist_cpu(cpu)->rd_base;
++
++		if (!rb || cpu == smp_processor_id())
++			continue;
++		ctlr = readl_relaxed(rb + GICR_CTLR);
++		if (!(ctlr & GICR_CTLR_ENABLE_LPIS))
++			continue;
++		writel_relaxed(ctlr & ~GICR_CTLR_ENABLE_LPIS, rb + GICR_CTLR);
++		for (n = 0; n < 100000; n++) {
++			if (!(readl_relaxed(rb + GICR_CTLR) &
++			      (GICR_CTLR_RWP | GICR_CTLR_ENABLE_LPIS)))
++				break;
++			udelay(1);
++		}
++		if (readl_relaxed(rb + GICR_CTLR) &
++		    (GICR_CTLR_RWP | GICR_CTLR_ENABLE_LPIS)) {
++			stuck++;
++			pr_err("GICv3: surface-hib: CPU%d rdist: cannot disable LPIs (CTLR %08x -> %08x WAKER %08x)\n",
++			       cpu, ctlr, readl_relaxed(rb + GICR_CTLR),
++			       readl_relaxed(rb + GICR_WAKER));
++		} else {
++			done++;
++		}
++	}
++	pr_info("GICv3: surface-hib: LPIs disabled on %d other redistributors (%d stuck), TYPER=%llx, before reprogramming PROPBASER %llx (ours %llx)\n",
++		done, stuck, (unsigned long long)gic_read_typer(rbase + GICR_TYPER),
++		(unsigned long long)prop,
++		(unsigned long long)gic_rdists->prop_table_pa);
++}
++
+ static void its_cpu_init_lpis(void)
+ {
+ 	void __iomem *rbase = gic_data_rdist_rd_base();
+@@ -3157,8 +3309,10 @@
+ 	phys_addr_t paddr;
+ 	u64 val, tmp;
+ 
+-	if (gic_data_rdist()->flags & RD_LOCAL_LPI_ENABLED)
++	if (gic_data_rdist()->flags & RD_LOCAL_LPI_ENABLED) {
++		its_hib_fix_rdist("cpu online");
+ 		return;
++	}
+ 
+ 	val = readl_relaxed(rbase + GICR_CTLR);
+ 	if ((gic_rdists->flags & RDIST_FLAGS_RD_TABLES_PREALLOCATED) &&
+@@ -5029,11 +5183,92 @@
+ 	return err;
+ }
+ 
++/*
++ * surface-hib (hib5): after a hibernation restore the ITS and the
++ * redistributors were last programmed by the boot (loader) kernel. The
++ * tables in memory are ours again, but whatever the hardware caches
++ * (DeviceID -> ITT, EventID -> LPI, LPI configuration) is still the boot
++ * kernel's. Symptom on the Surface N1X: NVMe/rtsx MSIs lost after resume
++ * ("completion polled"). Replay every device and event mapping.
++ * its_hib_remap=0 on the command line turns this off.
++ */
++static int its_hib_remap = 1;
++static int __init its_hib_remap_setup(char *s)
++{
++	return kstrtoint(s, 0, &its_hib_remap) == 0;
++}
++__setup("its_hib_remap=", its_hib_remap_setup);
++
++#ifdef CONFIG_HIBERNATION
++extern int in_suspend;
++#else
++#define in_suspend 1
++#endif
++
++static struct its_collection *its_build_mapti_nosync_cmd(struct its_node *its,
++							 struct its_cmd_block *cmd,
++							 struct its_cmd_desc *desc)
++{
++	its_build_mapti_cmd(its, cmd, desc);
++	return NULL;	/* the target CPU may be offline: no SYNC */
++}
++
++static void its_hib_replay(struct its_node *its)
++{
++	struct its_device *dev;
++	struct irq_desc *desc;
++	unsigned int irq, ndev = 0, nev = 0, ninv = 0, nskip = 0;
++	int cpu = smp_processor_id();
++
++	list_for_each_entry(dev, &its->its_device_list, entry) {
++		if (dev->event_map.vm) {
++			nskip++;
++			continue;
++		}
++		its_send_mapd(dev, 0);
++		memset(dev->itt, 0, dev->itt_sz);
++		gic_flush_dcache_to_poc(dev->itt, dev->itt_sz);
++		its_send_mapd(dev, 1);
++		ndev++;
++	}
++
++	for_each_irq_desc(irq, desc) {
++		struct irq_data *d = irq_desc_get_irq_data(desc);
++		struct its_cmd_desc cd;
++		u32 event;
++
++		if (!irqd_is_activated(d))
++			continue;
++		while (d && d->chip != &its_irq_chip)
++			d = d->parent_data;
++		if (!d)
++			continue;
++		dev = irq_data_get_irq_chip_data(d);
++		if (!dev || dev->its != its || dev->event_map.vm)
++			continue;
++		event = its_get_event_id(d);
++		cd.its_mapti_cmd.dev = dev;
++		cd.its_mapti_cmd.phys_id = d->hwirq;
++		cd.its_mapti_cmd.event_id = event;
++		its_send_single_command(its, its_build_mapti_nosync_cmd, &cd);
++		nev++;
++		if (dev->event_map.col_map[event] == cpu) {
++			its_send_inv(dev, event);
++			ninv++;
++		}
++	}
++	pr_info("ITS@%pa: surface-hib: replayed %u devices, %u events (%u inv on CPU%d), skipped %u vm devices\n",
++		&its->phys_base, ndev, nev, ninv, cpu, nskip);
++}
++
+ static void its_restore_enable(void *data)
+ {
+ 	struct its_node *its;
+ 	int ret;
+ 
++	its_hib_disable_all_rdists();
++	its_hib_fix_rdist("syscore resume");
++
+ 	raw_spin_lock(&its_lock);
+ 	list_for_each_entry(its, &its_nodes, entry) {
+ 		void __iomem *base;
+@@ -5050,6 +5285,17 @@
+ 		 * Firmware resuming with the ITS enabled is terminally broken.
+ 		 */
+ 		WARN_ON(readl_relaxed(base + GITS_CTLR) & GITS_CTLR_ENABLE);
++		pr_info("ITS@%pa: surface-hib: resume in_suspend=%d: CTLR=%08x CBASER=%llx (ours %llx) CREADR=%llx CWRITER=%llx BASER0=%llx (ours %llx) GICR_CTLR=%08x PROPBASER=%llx PENDBASER=%llx\n",
++			&its->phys_base, in_suspend, readl_relaxed(base + GITS_CTLR),
++			(unsigned long long)gits_read_cbaser(base + GITS_CBASER),
++			(unsigned long long)its->cbaser_save,
++			(unsigned long long)gic_read_typer(base + GITS_CREADR),
++			(unsigned long long)gic_read_typer(base + GITS_CWRITER),
++			(unsigned long long)gic_read_typer(base + GITS_BASER),
++			(unsigned long long)its->tables[0].val,
++			readl_relaxed(gic_data_rdist_rd_base() + GICR_CTLR),
++			(unsigned long long)gic_read_typer(gic_data_rdist_rd_base() + GICR_PROPBASER),
++			(unsigned long long)gic_read_typer(gic_data_rdist_rd_base() + GICR_PENDBASER));
+ 		ret = its_force_quiescent(base);
+ 		if (ret) {
+ 			pr_err("ITS@%pa: failed to quiesce on resume: %d\n",
+@@ -5083,8 +5329,12 @@
+ 		 * CID < HCC as specified in the GIC v3 Documentation.
+ 		 */
+ 		if (its->collections[smp_processor_id()].col_id <
+-		    GITS_TYPER_HCC(gic_read_typer(base + GITS_TYPER)))
++		    GITS_TYPER_HCC(gic_read_typer(base + GITS_TYPER)) ||
++		    (its_hib_remap && !in_suspend))
+ 			its_cpu_init_collection(its);
++
++		if (its_hib_remap && !in_suspend)
++			its_hib_replay(its);
+ 	}
+ 	raw_spin_unlock(&its_lock);
+ }
+diff -ruN a/drivers/pci/pci-driver.c b/drivers/pci/pci-driver.c
+--- a/drivers/pci/pci-driver.c
++++ b/drivers/pci/pci-driver.c
+@@ -538,11 +538,47 @@
+ 	pci_dev_put(pci_dev);
+ }
+ 
++/*
++ * hib_skip_shutdown=<drv1,drv2>: PCI drivers whose ->shutdown() is skipped on
++ * the power-off after a hibernation image was written (the image is already
++ * on disk; the nvidia driver hangs the SoC there with its GPU suspended).
++ */
++static char hib_skip_shutdown[128] = "nvidia";
++static int __init hib_skip_shutdown_setup(char *str)
++{
++	strscpy(hib_skip_shutdown, str, sizeof(hib_skip_shutdown));
++	return 1;
++}
++__setup("hib_skip_shutdown=", hib_skip_shutdown_setup);
++
++static bool pci_hib_skip_shutdown(struct pci_driver *drv)
++{
++	const char *p = hib_skip_shutdown;
++	size_t n = strlen(drv->name);
++
++	if (!system_entering_hibernation())
++		return false;
++	while (*p) {
++		if (!strncmp(p, drv->name, n) && (p[n] == ',' || p[n] == '\0'))
++			return true;
++		p = strchrnul(p, ',');
++		if (*p)
++			p++;
++	}
++	return false;
++}
++
+ static void pci_device_shutdown(struct device *dev)
+ {
+ 	struct pci_dev *pci_dev = to_pci_dev(dev);
+ 	struct pci_driver *drv = pci_dev->driver;
+ 
++	if (drv && pci_hib_skip_shutdown(drv)) {
++		pci_info(pci_dev, "hibernation power-off: skipping %s shutdown\n",
++			 drv->name);
++		return;
++	}
++
+ 	pm_runtime_resume(dev);
+ 
+ 	if (drv && drv->shutdown)
+diff -ruN a/drivers/usb/host/xhci-mtk-v2.c b/drivers/usb/host/xhci-mtk-v2.c
+--- a/drivers/usb/host/xhci-mtk-v2.c
++++ b/drivers/usb/host/xhci-mtk-v2.c
+@@ -600,8 +600,25 @@
+ 		check_val |= STS1_U3_MAC_RST;
+ 
+ 	status = usb_read_poll_timeout(ibase, IPPC_IP_PW_STS1, check_val, U3_CLK_WAIT_MS);
+-	if (status)
++	if (status) {
++		int ms;
++
+ 		dev_warn(priv->dev, " xHCI wait clocks timeout\n");
++		/* surface-hib iter94 (diagnostics): which bit is missing, and does it come later? */
++		dev_warn(priv->dev, "surface-hib: ippc sts1=%08x want=%08x ctrl0=%08x ctrl1=%08x ctrl2=%08x u3p0=%08x u2p0=%08x ck=%08x\n",
++			 usb_read(ibase, IPPC_IP_PW_STS1), check_val,
++			 usb_read(ibase, IPPC_IP_PW_CTRL0), usb_read(ibase, IPPC_IP_PW_CTRL1),
++			 usb_read(ibase, IPPC_IP_PW_CTRL2), usb_read(ibase, IPPC_U3_CTRL(0)),
++			 usb_read(ibase, IPPC_U2_CTRL(0)), usb_read(ibase, IPPC_CSR_CK_CTRL));
++		for (ms = 0; ms < 1000; ms += 10) {
++			if (!usb_read_poll_timeout(ibase, IPPC_IP_PW_STS1, check_val, 10)) {
++				status = 0;
++				break;
++			}
++		}
++		dev_warn(priv->dev, "surface-hib: ippc after +%d ms: sts1=%08x status=%d\n",
++			 ms, usb_read(ibase, IPPC_IP_PW_STS1), status);
++	}
+ 
+ 	return status;
+ }
+@@ -793,13 +810,17 @@
+ 
+ 	dev_dbg(priv->dev, " %s\n", __func__);
+ 
++	surface_hib_xhci_step(priv->dev, "exit_lps: before pwrap D0");
+ 	ret = mtk_pwrap_dev_resume(priv->pwrap_cfg, 0);
+ 	if (ret) {
+ 		dev_err(priv->dev, "pwrap resume failed (%d)\n", ret);
+ 		return ret;
+ 	}
++	surface_hib_xhci_step(priv->dev, "exit_lps: pwrap D0 done, before restore_local");
+ 
+-	return xhci_mtk_restore_local(priv);
++	ret = xhci_mtk_restore_local(priv);
++	surface_hib_xhci_step(priv->dev, "exit_lps: restore_local done");
++	return ret;
+ }
+ 
+ int xhci_mtk_enter_lps(struct xhci_hcd *xhci)
+diff -ruN a/drivers/usb/host/xhci-plat.c b/drivers/usb/host/xhci-plat.c
+--- a/drivers/usb/host/xhci-plat.c
++++ b/drivers/usb/host/xhci-plat.c
+@@ -594,7 +594,17 @@
+ }
+ EXPORT_SYMBOL_GPL(xhci_plat_remove);
+ 
+-static int xhci_plat_suspend_common(struct device *dev)
++/*
++ * surface-hib iter94: on MT8901 a Power Wrap D3 of the USB controllers powers
++ * the shared USB3/USB4 PHY down and nothing in Linux can set it up again (the
++ * boot firmware does that): after any D3 the USB3 MAC clock never comes back
++ * (IPPC STS1 bit 16), so the next freeze fails ("xHCI sleep failed") and a
++ * re-probe times out ("xHCI wait clocks timeout"). A hibernation freeze (image
++ * creation, and the loader kernel just before it jumps into the image) only has
++ * to quiesce the controller, so with lps == false the controller is stopped but
++ * left powered (no IPPC power-down, no D3).
++ */
++static int xhci_plat_suspend_common(struct device *dev, bool lps)
+ {
+ 	struct usb_hcd	*hcd = dev_get_drvdata(dev);
+ 	struct xhci_hcd	*xhci = hcd_to_xhci(hcd);
+@@ -620,7 +630,9 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	if (priv->is_mtk_v2) {
++	if (priv->is_mtk_v2 && !lps) {
++		dev_info(dev, "surface-hib: freeze without low-power entry (no D3)\n");
++	} else if (priv->is_mtk_v2) {
+ 		ret = xhci_mtk_enter_lps(xhci);
+ 		if (ret) {
+ 			rollback_ret = xhci_resume(xhci, false, false);
+@@ -652,15 +664,40 @@
+ 		return 0;
+ 	}
+ 
+-	return xhci_plat_suspend_common(dev);
++	return xhci_plat_suspend_common(dev, true);
+ }
+ 
+ static int xhci_plat_freeze(struct device *dev)
+ {
+-	return xhci_plat_suspend_common(dev);
++	return xhci_plat_suspend_common(dev, false);
++}
++
++static int xhci_plat_poweroff(struct device *dev)
++{
++	return xhci_plat_suspend_common(dev, true);
++}
++
++/*
++ * surface-hib iter96 (diagnostics): hibsess95b died in the restored kernel
++ * before any log reached the disk. With surface_hib_restore_delay_ms != 0 the
++ * .restore callbacks run one at a time, wait that long first (NVMe and the
++ * hibdbg logger are back by then) and log + sleep at every step, so the last
++ * marker on disk shows the step that kills the machine.
++ */
++static unsigned int surface_hib_restore_delay_ms;
++module_param(surface_hib_restore_delay_ms, uint, 0644);
++static DEFINE_MUTEX(surface_hib_restore_lock);
++static struct device *surface_hib_restore_dev;
++
++void surface_hib_xhci_step(struct device *dev, const char *what)
++{
++	if (!dev || READ_ONCE(surface_hib_restore_dev) != dev)
++		return;
++	dev_info(dev, "surface-hib: restore step: %s\n", what);
++	msleep(150);
+ }
+ 
+-static int xhci_plat_resume_common(struct device *dev, bool power_lost)
++static int xhci_plat_resume_common(struct device *dev, bool power_lost, bool lps)
+ {
+ 	struct usb_hcd	*hcd = dev_get_drvdata(dev);
+ 	struct xhci_plat_priv *priv = hcd_to_xhci_priv(hcd);
+@@ -679,11 +716,15 @@
+ 		}
+ 	}
+ 
+-	if (priv->is_mtk_v2) {
++	surface_hib_xhci_step(dev, "clocks done, before low-power exit");
++	if (priv->is_mtk_v2 && !lps) {
++		dev_info(dev, "surface-hib: thaw without low-power exit\n");
++	} else if (priv->is_mtk_v2) {
+ 		ret = xhci_mtk_exit_lps(xhci);
+ 		if (ret)
+ 			goto hc_inaccessible;
+ 	}
++	surface_hib_xhci_step(dev, "low-power exit done, before resume quirk");
+ 
+ 	/*
+ 	 * System PM clears its suspended bookkeeping before invoking this
+@@ -695,16 +736,19 @@
+ 	if (ret)
+ 		goto disable_clks;
+ 
++	surface_hib_xhci_step(dev, "before xhci_resume");
+ 	ret = xhci_resume(xhci, power_lost || priv->power_lost, false);
+ 	if (ret) {
+ 		if (priv->is_mtk_v2)
+ 			xhci_plat_hc_died(xhci, true);
+ 		goto disable_clks;
+ 	}
++	surface_hib_xhci_step(dev, "xhci_resume done");
+ 
+ 	ret = xhci_priv_post_resume_quirk(hcd);
+ 	if (ret)
+ 		goto disable_clks;
++	surface_hib_xhci_step(dev, "post-resume quirk done");
+ 
+ 	if (priv->is_mtk_v2) {
+ 		pm_runtime_set_active(dev);
+@@ -738,17 +782,38 @@
+ 		return 0;
+ 	}
+ 
+-	return xhci_plat_resume_common(dev, false);
++	return xhci_plat_resume_common(dev, false, true);
+ }
+ 
+ static int xhci_plat_thaw(struct device *dev)
+ {
+-	return xhci_plat_resume_common(dev, false);
++	return xhci_plat_resume_common(dev, false, false);
+ }
+ 
+ static int xhci_plat_restore(struct device *dev)
+ {
+-	return xhci_plat_resume_common(dev, true);
++	/*
++	 * The loader kernel left the controller powered (D0). D0 + local
++	 * register setup again is harmless and covers a loader kernel that
++	 * runs the old module.
++	 */
++	unsigned int delay = READ_ONCE(surface_hib_restore_delay_ms);
++	int ret;
++
++	if (!delay)
++		return xhci_plat_resume_common(dev, true, true);
++
++	mutex_lock(&surface_hib_restore_lock);
++	dev_info(dev, "surface-hib: restore diag: waiting %u ms\n", delay);
++	msleep(delay);
++	WRITE_ONCE(surface_hib_restore_dev, dev);
++	surface_hib_xhci_step(dev, "start");
++	ret = xhci_plat_resume_common(dev, true, true);
++	dev_info(dev, "surface-hib: restore diag: done ret=%d\n", ret);
++	msleep(150);
++	WRITE_ONCE(surface_hib_restore_dev, NULL);
++	mutex_unlock(&surface_hib_restore_lock);
++	return ret;
+ }
+ 
+ static int __maybe_unused xhci_plat_runtime_suspend(struct device *dev)
+@@ -789,7 +854,7 @@
+ 	.resume = pm_sleep_ptr(xhci_plat_resume),
+ 	.freeze = pm_sleep_ptr(xhci_plat_freeze),
+ 	.thaw = pm_sleep_ptr(xhci_plat_thaw),
+-	.poweroff = pm_sleep_ptr(xhci_plat_freeze),
++	.poweroff = pm_sleep_ptr(xhci_plat_poweroff),
+ 	.restore = pm_sleep_ptr(xhci_plat_restore),
+ 
+ 	SET_RUNTIME_PM_OPS(xhci_plat_runtime_suspend,
+diff -ruN a/kernel/power/swap.c b/kernel/power/swap.c
+--- a/kernel/power/swap.c
++++ b/kernel/power/swap.c
+@@ -478,6 +478,15 @@
+ 		error = mark_swapfiles(handle, flags);
+ 		pr_cont("|\n");
+ 		flush_swap_writer(handle);
++		/*
++		 * The image and its signature were written with REQ_SYNC only.
++		 * On disks with a volatile write cache they are lost if the
++		 * power-off that follows hangs and the user cuts power.
++		 */
++		if (blkdev_issue_flush(file_bdev(hib_resume_bdev_file)))
++			pr_warn("PM: hibernation: image cache flush failed\n");
++		else
++			pr_info("PM: hibernation: image flushed to disk\n");
+ 	}
+ 
+ 	if (error)
+diff -ruN a/sound/soc/sof/mediatek/mt8901/mt8901.c b/sound/soc/sof/mediatek/mt8901/mt8901.c
+--- a/sound/soc/sof/mediatek/mt8901/mt8901.c
++++ b/sound/soc/sof/mediatek/mt8901/mt8901.c
+@@ -157,9 +157,40 @@
+ 	return 0;
+ }
+ 
++/*
++ * surface-hib: after a hibernation image is restored the SSPM firmware is a
++ * fresh instance. It only knows the devices the boot (loader) kernel
++ * registered before it loaded the image; this driver is a module that loads
++ * later, so the DSPs are unknown to it and the first D0 request is never
++ * acknowledged (10 s SCMI timeout, SSPM dead afterwards). Register the
++ * device again before anything else is sent for it.
++ */
++static int sof_mt8901_restore(struct device *dev)
++{
++	struct acpi_buffer acpi_path = { ACPI_ALLOCATE_BUFFER, NULL };
++	struct acpi_device *adev = ACPI_COMPANION(dev);
++
++	if (adev && ACPI_SUCCESS(acpi_get_name(adev->handle, ACPI_FULL_PATHNAME,
++					       &acpi_path))) {
++		void *ctrl = mtk_pwrap_dev_probe(acpi_path.pointer);
++
++		dev_info(dev, "surface-hib: pwrap re-probe after restore for %s: %s\n",
++			 (char *)acpi_path.pointer, ctrl ? "ok" : "FAILED");
++		kfree(acpi_path.pointer);
++	} else {
++		dev_warn(dev, "surface-hib: no ACPI path, pwrap re-probe skipped\n");
++	}
++
++	return pm_runtime_force_resume(dev);
++}
++
+ static const struct dev_pm_ops sof_mt8901_pm = {
+-	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
+-			    pm_runtime_force_resume)
++	.suspend = pm_sleep_ptr(pm_runtime_force_suspend),
++	.resume = pm_sleep_ptr(pm_runtime_force_resume),
++	.freeze = pm_sleep_ptr(pm_runtime_force_suspend),
++	.thaw = pm_sleep_ptr(pm_runtime_force_resume),
++	.poweroff = pm_sleep_ptr(pm_runtime_force_suspend),
++	.restore = pm_sleep_ptr(sof_mt8901_restore),
+ 	RUNTIME_PM_OPS(sof_mt8901_runtime_suspend,
+ 		       sof_mt8901_runtime_resume, NULL)
+ };

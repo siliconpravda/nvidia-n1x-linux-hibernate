@@ -1,0 +1,122 @@
+--- drivers/irqchip/irq-gic-v3-its.c.bak-hib5	2026-12-04 17:11:04.600758871 -0500
++++ drivers/irqchip/irq-gic-v3-its.c	2026-12-04 18:03:51.602064330 -0500
+@@ -3150,6 +3150,98 @@
+ 	return val;
+ }
+ 
++/*
++ * surface-hib (hib6): after a hibernation restore every redistributor still
++ * has EnableLPIs set with the PROPBASER/PENDBASER of the boot (loader)
++ * kernel. Its early allocations do not always land on the same pages as
++ * ours (seen: 0x100540000 vs 0x100550000), and then no LPI is enabled as
++ * far as the hardware can tell: all MSIs are lost. Point the redistributor
++ * of this CPU at our tables again (needs GICR_CTLR.CES).
++ */
++static int its_hib_remap;
++
++static void its_hib_fix_rdist(const char *why)
++{
++	void __iomem *rbase = gic_data_rdist_rd_base();
++	struct page *pend_page = gic_data_rdist()->pend_page;
++	u64 prop, pend, val, tmp;
++	u32 ctlr;
++	int n;
++
++	if (!its_hib_remap || !pend_page ||
++	    (gic_data_rdist()->flags & RD_LOCAL_PENDTABLE_PREALLOCATED) ||
++	    (gic_rdists->flags & RDIST_FLAGS_RD_TABLES_PREALLOCATED))
++		return;
++
++	ctlr = readl_relaxed(rbase + GICR_CTLR);
++	prop = gicr_read_propbaser(rbase + GICR_PROPBASER);
++	pend = gicr_read_pendbaser(rbase + GICR_PENDBASER);
++	if ((ctlr & GICR_CTLR_ENABLE_LPIS) &&
++	    (prop & GENMASK_ULL(51, 12)) == gic_rdists->prop_table_pa &&
++	    (pend & GENMASK_ULL(51, 16)) == page_to_phys(pend_page))
++		return;
++
++	if (ctlr & GICR_CTLR_ENABLE_LPIS) {
++		writel_relaxed(ctlr & ~GICR_CTLR_ENABLE_LPIS, rbase + GICR_CTLR);
++		for (n = 0; n < 1000000; n++) {
++			if (!(readl_relaxed(rbase + GICR_CTLR) &
++			      (GICR_CTLR_RWP | GICR_CTLR_ENABLE_LPIS)))
++				break;
++			udelay(1);
++		}
++		if (readl_relaxed(rbase + GICR_CTLR) &
++		    (GICR_CTLR_RWP | GICR_CTLR_ENABLE_LPIS)) {
++			pr_err("GICv3: CPU%d: surface-hib: cannot disable LPIs (CTLR=%08x), tables stay PROPBASER=%llx PENDBASER=%llx\n",
++			       smp_processor_id(), readl_relaxed(rbase + GICR_CTLR),
++			       (unsigned long long)prop, (unsigned long long)pend);
++			return;
++		}
++	}
++
++	val = (gic_rdists->prop_table_pa |
++	       GICR_PROPBASER_InnerShareable |
++	       GICR_PROPBASER_RaWaWb |
++	       ((LPI_NRBITS - 1) & GICR_PROPBASER_IDBITS_MASK));
++	gicr_write_propbaser(val, rbase + GICR_PROPBASER);
++	tmp = gicr_read_propbaser(rbase + GICR_PROPBASER);
++	if (!rdists_support_shareable())
++		tmp &= ~GICR_PROPBASER_SHAREABILITY_MASK;
++	if (!(tmp & GICR_PROPBASER_SHAREABILITY_MASK)) {
++		val &= ~(GICR_PROPBASER_SHAREABILITY_MASK |
++			 GICR_PROPBASER_CACHEABILITY_MASK);
++		val |= GICR_PROPBASER_nC;
++		gicr_write_propbaser(val, rbase + GICR_PROPBASER);
++	}
++
++	/* pending state from before the hibernation is stale: start clean */
++	memset(page_address(pend_page), 0, LPI_PENDBASE_SZ);
++	gic_flush_dcache_to_poc(page_address(pend_page), LPI_PENDBASE_SZ);
++	val = (page_to_phys(pend_page) |
++	       GICR_PENDBASER_InnerShareable |
++	       GICR_PENDBASER_RaWaWb |
++	       GICR_PENDBASER_PTZ);
++	gicr_write_pendbaser(val, rbase + GICR_PENDBASER);
++	tmp = gicr_read_pendbaser(rbase + GICR_PENDBASER);
++	if (!rdists_support_shareable())
++		tmp &= ~GICR_PENDBASER_SHAREABILITY_MASK;
++	if (!(tmp & GICR_PENDBASER_SHAREABILITY_MASK)) {
++		val &= ~(GICR_PENDBASER_SHAREABILITY_MASK |
++			 GICR_PENDBASER_CACHEABILITY_MASK);
++		val |= GICR_PENDBASER_nC;
++		gicr_write_pendbaser(val, rbase + GICR_PENDBASER);
++	}
++
++	writel_relaxed(readl_relaxed(rbase + GICR_CTLR) | GICR_CTLR_ENABLE_LPIS,
++		       rbase + GICR_CTLR);
++	dsb(sy);
++	pr_info("GICv3: CPU%d: surface-hib: rdist LPI tables reprogrammed (%s): CTLR %08x -> %08x PROPBASER %llx -> %llx PENDBASER %llx -> %llx\n",
++		smp_processor_id(), why, ctlr, readl_relaxed(rbase + GICR_CTLR),
++		(unsigned long long)prop,
++		(unsigned long long)gicr_read_propbaser(rbase + GICR_PROPBASER),
++		(unsigned long long)pend,
++		(unsigned long long)gicr_read_pendbaser(rbase + GICR_PENDBASER));
++}
++
+ static void its_cpu_init_lpis(void)
+ {
+ 	void __iomem *rbase = gic_data_rdist_rd_base();
+@@ -3157,8 +3249,10 @@
+ 	phys_addr_t paddr;
+ 	u64 val, tmp;
+ 
+-	if (gic_data_rdist()->flags & RD_LOCAL_LPI_ENABLED)
++	if (gic_data_rdist()->flags & RD_LOCAL_LPI_ENABLED) {
++		its_hib_fix_rdist("cpu online");
+ 		return;
++	}
+ 
+ 	val = readl_relaxed(rbase + GICR_CTLR);
+ 	if ((gic_rdists->flags & RDIST_FLAGS_RD_TABLES_PREALLOCATED) &&
+@@ -5112,6 +5206,8 @@
+ 	struct its_node *its;
+ 	int ret;
+ 
++	its_hib_fix_rdist("syscore resume");
++
+ 	raw_spin_lock(&its_lock);
+ 	list_for_each_entry(its, &its_nodes, entry) {
+ 		void __iomem *base;

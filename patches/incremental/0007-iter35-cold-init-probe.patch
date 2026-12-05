@@ -1,0 +1,90 @@
+--- src/nvidia/src/kernel/gpu/gsp/message_queue_cpu.c.bak-iter35	2026-12-04 16:00:17.699067952 -0500
++++ src/nvidia/src/kernel/gpu/gsp/message_queue_cpu.c	2026-12-04 16:00:17.710258574 -0500
+@@ -339,6 +339,49 @@
+     return nvStatus;
+ }
+ 
++/*
++ * surface-hib (iter35): GSP-RM was cold-booted behind our back (hibernate
++ * through a real reset). Dump both queue headers, then re-create the command
++ * queue TX side so that both ends start from an empty queue again.
++ */
++NV_STATUS GspMsgQueueSurfaceHibReinit(OBJGPU *pGpu, MESSAGE_QUEUE_INFO *pMQI)
++{
++    int nRet;
++    NvU32 cmdHead, cmdTail;
++    NvU32 *c, *s;
++
++    if ((pMQI == NULL) || (pMQI->pCommandQueue == NULL) || (pMQI->pStatusQueue == NULL))
++        return NV_ERR_INVALID_STATE;
++
++    c = (NvU32 *)pMQI->pCommandQueue;
++    s = (NvU32 *)pMQI->pStatusQueue;
++    NV_PRINTF(LEVEL_ERROR, "surface-hib: cold-init: cmdq hdr %08x %08x %08x %08x %08x %08x %08x %08x | rx %08x\n",
++              c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8]);
++    NV_PRINTF(LEVEL_ERROR, "surface-hib: cold-init: statq hdr %08x %08x %08x %08x %08x %08x %08x %08x | rx %08x\n",
++              s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8]);
++
++    nRet = msgqInit(&pMQI->hQueue, pMQI->pMetaData);
++    if (nRet < 0)
++    {
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: cold-init: msgqInit failed: %d\n", nRet);
++        return NV_ERR_GENERIC;
++    }
++
++    NV_ASSERT_OK_OR_RETURN(gpuGetGspMsgQueueRegisters(pGpu, RPC_TASK_RM_QUEUE_IDX, &cmdHead, &cmdTail, NULL, NULL));
++
++    nRet = msgqTxCreate(pMQI->hQueue,
++                pMQI->pCommandQueue,
++                pMQI->commandQueueSize,
++                pMQI->queueElementSizeMin,
++                pMQI->queueHeaderAlign,
++                pMQI->queueElementAlign,
++                pGpu,
++                cmdHead,
++                cmdTail);
++    NV_PRINTF(LEVEL_ERROR, "surface-hib: cold-init: msgqTxCreate = %d\n", nRet);
++    return (nRet < 0) ? NV_ERR_GENERIC : NV_OK;
++}
++
+ NV_STATUS GspStatusQueueInit(OBJGPU *pGpu, MESSAGE_QUEUE_INFO **ppMQI)
+ {
+     NV_STATUS  nvStatus = NV_ERR_GENERIC;
+--- src/nvidia/src/kernel/gpu/gsp/arch/hopper/kernel_gsp_gh100.c.bak-iter35	2026-12-04 16:00:17.701067991 -0500
++++ src/nvidia/src/kernel/gpu/gsp/arch/hopper/kernel_gsp_gh100.c	2026-12-04 16:00:17.710381648 -0500
+@@ -930,6 +930,8 @@
+  * @return NV_OK if GSP-RM RISCV boot was successful.
+  *         Appropriate NV_ERR_xxx value otherwise.
+  */
++extern int surface_hib_bootmode; /* nv.c */
++NV_STATUS GspMsgQueueSurfaceHibReinit(OBJGPU *pGpu, MESSAGE_QUEUE_INFO *pMQI);
+ /* surface-hib: debug dump of GSP/SEC2/WPR state around hibernate SR */
+ void kgspSurfaceHibDump(OBJGPU *pGpu, KernelGsp *pKernelGsp, const char *tag);
+ void
+@@ -1125,6 +1127,26 @@
+         //
+         NV_ASSERT_OK_OR_RETURN(kgspSendInitRpcs(pGpu, pKernelGsp));
+     }
++    else if ((surface_hib_bootmode == 3) && pGpu->pGpuArch->bGpuArchIsZeroFb)
++    {
++        //
++        // surface-hib (iter35): after a hibernate through a real reset the FMC
++        // starts GSP-RM cold: it sits in its init function polling the command
++        // queue for GSP_INIT (hibsess34a: PC 0x1ad29b8). Give it what it waits
++        // for instead of waiting for RESUME_DONE.
++        //
++        NV_STATUS chStatus;
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: cold-init: bootMode 0x%x, sending GSP_INIT instead of waiting for RESUME_DONE\n", bootMode);
++        chStatus = GspMsgQueueSurfaceHibReinit(pGpu, pKernelGsp->pRpc->pMessageQueueInfo);
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: cold-init: queue reinit status=0x%x\n", chStatus);
++        NV_ASSERT_OK_OR_RETURN(chStatus);
++        chStatus = GspStatusQueueInit(pGpu, &pKernelGsp->pRpc->pMessageQueueInfo);
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: cold-init: status queue link status=0x%x\n", chStatus);
++        NV_ASSERT_OK_OR_RETURN(chStatus);
++        chStatus = kgspSendInitRpcs(pGpu, pKernelGsp);
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: cold-init: GSP_INIT status=0x%x\n", chStatus);
++        NV_ASSERT_OK_OR_RETURN(chStatus);
++    }
+     else
+     {
+         NV_ASSERT_OK_OR_RETURN(kgspWaitForRmResumeDone(pGpu, pKernelGsp));

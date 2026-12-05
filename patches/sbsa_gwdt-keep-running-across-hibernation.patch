@@ -1,0 +1,81 @@
+--- drivers/watchdog/sbsa_gwdt.c
++++ drivers/watchdog/sbsa_gwdt.c
+@@ -148,6 +148,17 @@
+ 		 "Watchdog cannot be stopped once started (default="
+ 		 __MODULE_STRING(WATCHDOG_NOWAYOUT) ")");
+ 
++/*
++ * surface-hib: keep_in_hibernate=1 leaves an armed watchdog running through
++ * hibernation and resume (the watchdog core keeps refreshing it from its
++ * kthread worker while the kernel is alive), so a wedged hibernate or resume
++ * resets the machine instead of hanging. s2idle/suspend is unchanged.
++ */
++static bool keep_in_hibernate;
++module_param(keep_in_hibernate, bool, 0644);
++MODULE_PARM_DESC(keep_in_hibernate, "Keep an armed watchdog running across hibernation (default=0)");
++static bool sbsa_gwdt_hib_transition;
++
+ static bool early_enable;
+ module_param(early_enable, bool, 0);
+ MODULE_PARM_DESC(early_enable,
+@@ -566,6 +577,10 @@
+ 	int ret = 0;
+ 
+ 	spin_lock_irqsave(&sbsa_gwdt_lock, flags);
++	if (keep_in_hibernate && sbsa_gwdt_hib_transition) {
++		pr_info("sbsa-gwdt: surface-hib: kept running across hibernation\n");
++		goto out;
++	}
+ 	/*
+ 	 * An armed watchdog that can neither be stopped nor parked (a
+ 	 * version 0 MediaTek block: its 32-bit WOR cannot cover a sleep)
+@@ -618,13 +633,17 @@
+ {
+ 	switch (mode) {
+ 	case PM_SUSPEND_PREPARE:
++		sbsa_gwdt_hib_transition = false;
++		return notifier_from_errno(sbsa_gwdt_sleep_stop());
+ 	case PM_HIBERNATION_PREPARE:
+ 	case PM_RESTORE_PREPARE:
++		sbsa_gwdt_hib_transition = true;
+ 		return notifier_from_errno(sbsa_gwdt_sleep_stop());
+ 	case PM_POST_SUSPEND:
+ 	case PM_POST_HIBERNATION:
+ 	case PM_POST_RESTORE:
+ 		sbsa_gwdt_sleep_restart();
++		sbsa_gwdt_hib_transition = false;
+ 		break;
+ 	}
+ 
+@@ -678,8 +697,31 @@
+ 	return sbsa_gwdt_sleep_stop();
+ }
+ 
++/*
++ * surface-hib: after a real hibernate the restored kernel runs on a board that
++ * was power-cycled, so the block is disabled again. Re-arm it as early as
++ * possible in the restore so a wedged device restore (e.g. the GPU) resets.
++ */
++static int sbsa_gwdt_restore_early(struct device *dev)
++{
++	struct sbsa_gwdt *gwdt;
++	unsigned long flags;
++
++	if (!keep_in_hibernate || !sbsa_gwdt_hib_transition)
++		return 0;
++	spin_lock_irqsave(&sbsa_gwdt_lock, flags);
++	list_for_each_entry(gwdt, &sbsa_gwdt_list, node)
++		if (gwdt->hw_armed) {
++			sbsa_gwdt_hw_start(gwdt);
++			pr_info("sbsa-gwdt: surface-hib: re-armed after restore\n");
++		}
++	spin_unlock_irqrestore(&sbsa_gwdt_lock, flags);
++	return 0;
++}
++
+ static const struct dev_pm_ops sbsa_gwdt_pm_ops = {
+ 	.prepare = pm_sleep_ptr(sbsa_gwdt_prepare),
++	.restore_early = pm_sleep_ptr(sbsa_gwdt_restore_early),
+ };
+ 
+ static int sbsa_gwdt_probe(struct platform_device *pdev)

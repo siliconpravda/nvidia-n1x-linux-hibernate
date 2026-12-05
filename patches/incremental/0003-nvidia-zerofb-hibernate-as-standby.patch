@@ -1,0 +1,33 @@
+diff --git a/src/nvidia/arch/nvalloc/unix/src/dynamic-power.c b/src/nvidia/arch/nvalloc/unix/src/dynamic-power.c
+index 8bf8a34..746cca7 100644
+--- a/src/nvidia/arch/nvalloc/unix/src/dynamic-power.c
++++ b/src/nvidia/arch/nvalloc/unix/src/dynamic-power.c
+@@ -2684,6 +2684,28 @@ NV_STATUS NV_API_CALL rm_power_management(
+                     {
+                         nv_priv_t *nvp = NV_GET_NV_PRIV(pNv);
+ 
++                        //
++                        // surface-hib: zero-FB chips (GB10B/GB20B, e.g. N1X) have no
++                        // VRAM. The SR_SUSPEND/SR_RESUME GSP mode used for hibernate
++                        // never releases lockdown on resume there, while the standby
++                        // path (the one s2idle uses) works. Treat hibernate as standby;
++                        // InHibernate stays false, so resume takes the standby path too.
++                        //
++                        if ((pmAction == NV_PM_ACTION_HIBERNATE) &&
++                            pGpu->pGpuArch->bGpuArchIsZeroFb)
++                        {
++                            NV_PRINTF(LEVEL_ERROR,
++                                      "surface-hib: zero-FB GPU, hibernate via standby path (s0ix_pm=%d)\n",
++                                      nvp->s0ix_pm_enabled);
++                            pmAction = NV_PM_ACTION_STANDBY;
++                        }
++                        else if (pmAction == NV_PM_ACTION_RESUME)
++                        {
++                            NV_PRINTF(LEVEL_ERROR,
++                                      "surface-hib: resume (InHibernate=%d s0ix_pm=%d)\n",
++                                      nvp->pm_state.InHibernate, nvp->s0ix_pm_enabled);
++                        }
++
+                         //
+                         // Before going to S3 or S4, remove idle holdoff which was
+                         // applied during gc6 exit.

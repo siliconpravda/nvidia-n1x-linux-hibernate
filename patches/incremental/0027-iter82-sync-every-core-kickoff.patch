@@ -1,0 +1,48 @@
+--- src/nvidia-modeset/src/nvkms.c.bak-iter82	2026-12-04 23:23:51.055012882 -0500
++++ src/nvidia-modeset/src/nvkms.c	2026-12-04 23:23:51.070179623 -0500
+@@ -7015,8 +7015,8 @@
+             nvSurfaceHibTraceStart(3600ULL * 1000000ULL); /* surface-hib iter73 */
+             nvSurfaceHibTraceStep("nvKmsResume begin");
+             {
+-                extern NvBool nvSurfaceHibKickArmed; /* surface-hib iter81 */
+-                nvSurfaceHibKickArmed = TRUE;
++                extern NvU32 nvSurfaceHibKickArmed; /* surface-hib iter81/82 */
++                nvSurfaceHibKickArmed = 16;
+             }
+ 
+             if (nvResumeDevEvo(pDevEvo)) {
+@@ -7036,6 +7036,10 @@
+                 }
+             }
+             nvSurfaceHibTraceStep("nvKmsResume end");
++            {
++                extern NvU32 nvSurfaceHibKickArmed; /* surface-hib iter82 */
++                nvSurfaceHibKickArmed = 0;
++            }
+             nvSurfaceHibTraceSummary("resume");
+             nvSurfaceHibTraceStart(60ULL * 1000000ULL);
+         }
+--- src/nvidia-modeset/src/nvkms-dma.c.bak-iter82	2026-12-04 23:23:51.060429575 -0500
++++ src/nvidia-modeset/src/nvkms-dma.c	2026-12-04 23:23:51.069811392 -0500
+@@ -36,7 +36,9 @@
+ 
+ /* surface-hib iter81: set by nvKmsResume; the first core channel kickoff after
+  * it is sent at a fixed phase after the end of vblank (see nv.c). */
+-NvBool nvSurfaceHibKickArmed = FALSE;
++/* iter82: counter; EVERY core kickoff during nvKmsResume is synced (the first
++ * one is channel setup, not the head-shutdown update). */
++NvU32 nvSurfaceHibKickArmed = 0;
+ 
+ void nvDmaKickoffEvo(NVEvoChannelPtr pChannel)
+ {
+@@ -47,8 +49,8 @@
+         return;
+     }
+ 
+-    if (nvSurfaceHibKickArmed && ((pChannel->hwclass & 0xff) == 0x7d)) {
+-        nvSurfaceHibKickArmed = FALSE;
++    if ((nvSurfaceHibKickArmed != 0) && ((pChannel->hwclass & 0xff) == 0x7d)) {
++        nvSurfaceHibKickArmed--;
+         nvkms_surface_hib_kick_sync();
+         EvoCoreKickoff(p, putOffset);
+         nvkms_surface_hib_kick_report();

@@ -1,0 +1,45 @@
+--- sound/soc/sof/mediatek/mt8901/mt8901.c.bak-iter93	2026-12-05 01:58:28.319706304 -0500
++++ sound/soc/sof/mediatek/mt8901/mt8901.c	2026-12-05 01:58:28.328176691 -0500
+@@ -157,9 +157,40 @@
+ 	return 0;
+ }
+ 
++/*
++ * surface-hib: after a hibernation image is restored the SSPM firmware is a
++ * fresh instance. It only knows the devices the boot (loader) kernel
++ * registered before it loaded the image; this driver is a module that loads
++ * later, so the DSPs are unknown to it and the first D0 request is never
++ * acknowledged (10 s SCMI timeout, SSPM dead afterwards). Register the
++ * device again before anything else is sent for it.
++ */
++static int sof_mt8901_restore(struct device *dev)
++{
++	struct acpi_buffer acpi_path = { ACPI_ALLOCATE_BUFFER, NULL };
++	struct acpi_device *adev = ACPI_COMPANION(dev);
++
++	if (adev && ACPI_SUCCESS(acpi_get_name(adev->handle, ACPI_FULL_PATHNAME,
++					       &acpi_path))) {
++		void *ctrl = mtk_pwrap_dev_probe(acpi_path.pointer);
++
++		dev_info(dev, "surface-hib: pwrap re-probe after restore for %s: %s\n",
++			 (char *)acpi_path.pointer, ctrl ? "ok" : "FAILED");
++		kfree(acpi_path.pointer);
++	} else {
++		dev_warn(dev, "surface-hib: no ACPI path, pwrap re-probe skipped\n");
++	}
++
++	return pm_runtime_force_resume(dev);
++}
++
+ static const struct dev_pm_ops sof_mt8901_pm = {
+-	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
+-			    pm_runtime_force_resume)
++	.suspend = pm_sleep_ptr(pm_runtime_force_suspend),
++	.resume = pm_sleep_ptr(pm_runtime_force_resume),
++	.freeze = pm_sleep_ptr(pm_runtime_force_suspend),
++	.thaw = pm_sleep_ptr(pm_runtime_force_resume),
++	.poweroff = pm_sleep_ptr(pm_runtime_force_suspend),
++	.restore = pm_sleep_ptr(sof_mt8901_restore),
+ 	RUNTIME_PM_OPS(sof_mt8901_runtime_suspend,
+ 		       sof_mt8901_runtime_resume, NULL)
+ };

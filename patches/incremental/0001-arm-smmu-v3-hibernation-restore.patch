@@ -1,0 +1,112 @@
+--- a/drivers/iommu/arm/arm-smmu-v3/arm-smmu-v3.c	2026-12-03 18:14:43.284718068 -0500
++++ b/drivers/iommu/arm/arm-smmu-v3/arm-smmu-v3.c	2026-12-03 18:14:26.558094344 -0500
+@@ -4401,6 +4401,9 @@
+ 	}
+ }
+ 
++/* Set while arm_smmu_device_reset() runs from the hibernation restore path. */
++static bool arm_smmu_pm_restoring;
++
+ static int arm_smmu_setup_irqs(struct arm_smmu_device *smmu)
+ {
+ 	int ret, irq;
+@@ -4415,7 +4418,9 @@
+ 	}
+ 
+ 	irq = smmu->combined_irq;
+-	if (irq) {
++	if (arm_smmu_pm_restoring) {
++		/* handlers are still requested from probe; only re-enable below */
++	} else if (irq) {
+ 		/*
+ 		 * Cavium ThunderX2 implementation doesn't support unique irq
+ 		 * lines. Use a single irq line for all the SMMUv3 interrupts.
+@@ -4558,7 +4563,7 @@
+ 	 * errors would be visible. Ack everything prior to re-enabling the CMDQ
+ 	 * as a stale CMDQ_ERR would halt the CMDQ and new command will timeout.
+ 	 */
+-	if (is_kdump_kernel()) {
++	if (is_kdump_kernel() || arm_smmu_pm_restoring) {
+ 		u32 gerror = readl_relaxed(smmu->base + ARM_SMMU_GERROR);
+ 		u32 gerrorn = readl_relaxed(smmu->base + ARM_SMMU_GERRORN);
+ 
+@@ -5354,6 +5359,71 @@
+ 	arm_smmu_device_disable(smmu);
+ }
+ 
++#ifdef CONFIG_PM_SLEEP
++/*
++ * Hibernation support (surface-hib patch).
++ *
++ * On resume from hibernation a fresh "restore" kernel boots, probes the SMMUs
++ * and programs them with its own stream table and queues. It then jumps into
++ * the hibernated kernel, whose memory overwrites those tables. Without a
++ * restore callback the SMMU keeps walking the restore kernel's (now garbage)
++ * tables: CMD_SYNC timeouts, bogus events, and DMA from every device behind
++ * it fails (GPU FWSEC boot error 0x6, Wi-Fi firmware timeouts, ...).
++ *
++ * No freeze hook: issuing commands from freeze_noirq hung hibernation entry
++ * (hib2 test, 2026-12-03). restore_noirq resets the queues itself.
++ * restore_noirq: re-program the SMMU from our own (restored) structures.
++ */
++static void arm_smmu_pm_dump(struct arm_smmu_device *smmu, const char *when)
++{
++	dev_info(smmu->dev,
++		 "hib %s: CR0=%#x GERROR=%#x GERRORN=%#x STRTAB_BASE=%#llx (ours %#llx) CMDQ_BASE=%#llx (ours %#llx) CMDQ prod=%#x cons=%#x (ours %#x/%#x)\n",
++		 when,
++		 readl_relaxed(smmu->base + ARM_SMMU_CR0),
++		 readl_relaxed(smmu->base + ARM_SMMU_GERROR),
++		 readl_relaxed(smmu->base + ARM_SMMU_GERRORN),
++		 readq_relaxed(smmu->base + ARM_SMMU_STRTAB_BASE),
++		 (u64)((smmu->features & ARM_SMMU_FEAT_2_LVL_STRTAB) ?
++			smmu->strtab_cfg.l2.l1_dma : smmu->strtab_cfg.linear.ste_dma),
++		 readq_relaxed(smmu->base + ARM_SMMU_CMDQ_BASE),
++		 smmu->cmdq.q.q_base,
++		 readl_relaxed(smmu->cmdq.q.prod_reg),
++		 readl_relaxed(smmu->cmdq.q.cons_reg),
++		 smmu->cmdq.q.llq.prod, smmu->cmdq.q.llq.cons);
++}
++
++static int arm_smmu_pm_restore_noirq(struct device *dev)
++{
++	struct arm_smmu_device *smmu = dev_get_drvdata(dev);
++	int ret;
++
++	if (!smmu)
++		return 0;
++	arm_smmu_pm_dump(smmu, "restore-before");
++	/* hw queues are reprogrammed from llq: start them empty */
++	smmu->cmdq.q.llq.cons = smmu->cmdq.q.llq.prod & ~CMDQ_PROD_OWNED_FLAG;
++	smmu->cmdq.q.llq.prod = smmu->cmdq.q.llq.cons;
++	smmu->evtq.q.llq.prod = smmu->evtq.q.llq.cons;
++	smmu->priq.q.llq.prod = smmu->priq.q.llq.cons;
++
++	arm_smmu_pm_restoring = true;
++	ret = arm_smmu_device_reset(smmu);
++	arm_smmu_pm_restoring = false;
++
++	arm_smmu_pm_dump(smmu, "restore-after");
++	if (ret)
++		dev_err(smmu->dev, "hib restore: reset failed: %d\n", ret);
++	return ret;
++}
++
++static const struct dev_pm_ops arm_smmu_pm_ops = {
++	.restore_noirq	= arm_smmu_pm_restore_noirq,
++};
++#define ARM_SMMU_PM_OPS	(&arm_smmu_pm_ops)
++#else
++#define ARM_SMMU_PM_OPS	NULL
++#endif
++
+ static const struct of_device_id arm_smmu_of_match[] = {
+ 	{ .compatible = "arm,smmu-v3", },
+ 	{ },
+@@ -5371,6 +5441,7 @@
+ 		.name			= "arm-smmu-v3",
+ 		.of_match_table		= arm_smmu_of_match,
+ 		.suppress_bind_attrs	= true,
++		.pm			= ARM_SMMU_PM_OPS,
+ 	},
+ 	.probe	= arm_smmu_device_probe,
+ 	.remove = arm_smmu_device_remove,

@@ -1,0 +1,91 @@
+--- kernel-open/nvidia/nv.c.bak-iter76	2026-12-04 21:32:00.220179308 -0500
++++ kernel-open/nvidia/nv.c	2026-12-04 22:22:00.481423808 -0500
+@@ -5697,6 +5697,47 @@
+     printk(KERN_ERR "NVRM: surface-hib: %s FLR rc=%d id %08x -> %08x\n", who, r, id0, id1);
+ }
+ 
++/* iter76: dump the display front-end registers (BAR0) at fixed points of the hibernate resume,
++ * to compare a good resume with one where the fresh GSP-RM display side hangs in the first modeset.
++ * Lines whose 8 words are all zero or all 0xbadfxxxx are skipped. */
++int surface_hib_dispregs = 1;
++module_param(surface_hib_dispregs, int, 0644);
++MODULE_PARM_DESC(surface_hib_dispregs, "surface-hib: 1=log display registers before/after the RM resume and the RPC replay (iter76)");
++static nv_state_t *shd_nv;
++void surface_hib_dispregs_dump(const char *tag)
++{
++    static const struct { u32 base, len; } rg[] = {
++        { 0x610000, 0x800 }, { 0x611600, 0xa00 }, { 0x612000, 0x400 }, { 0x616000, 0x800 },
++    };
++    nv_state_t *nv = shd_nv;
++    volatile NvU32 *map;
++    unsigned int i, k, lines = 0;
++    u32 a, w[8];
++
++    if (!surface_hib_dispregs || (nv == NULL) || (nv->regs == NULL) || (nv->regs->map == NULL))
++        return;
++    map = (volatile NvU32 *)nv->regs->map;
++    for (i = 0; i < ARRAY_SIZE(rg); i++)
++    {
++        for (a = rg[i].base; a < rg[i].base + rg[i].len; a += 0x20)
++        {
++            int skip = 1;
++            for (k = 0; k < 8; k++)
++            {
++                w[k] = map[(a >> 2) + k];
++                if ((w[k] != 0) && ((w[k] & 0xffff0000) != 0xbadf0000))
++                    skip = 0;
++            }
++            if (skip)
++                continue;
++            printk(KERN_WARNING "NVRM: surface-hib: dispregs[%s] %06x: %08x %08x %08x %08x %08x %08x %08x %08x\n",
++                   tag, a, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
++            lines++;
++        }
++    }
++    printk(KERN_WARNING "NVRM: surface-hib: dispregs[%s] done, %u lines\n", tag, lines);
++}
++
+ int nv_pmops_restore(
+     struct device *dev
+ )
+@@ -5707,7 +5748,14 @@
+         surface_hib_do_flr(to_pci_dev(dev), "restore");
+     /* no-op unless nv_pmops_freeze saved the carveout (also covers an aborted hibernate) */
+     surface_hib_carve_restore_keep();
++    {
++        nv_linux_state_t *nvl76 = dev_is_pci(dev) ? pci_get_drvdata(to_pci_dev(dev)) : dev_get_drvdata(dev);
++        shd_nv = (nvl76 != NULL) ? NV_STATE_PTR(nvl76) : NULL;
++    }
++    surface_hib_dispregs_dump("pre-rm-resume");
+     status = nvidia_resume(dev, NV_PM_ACTION_RESUME);
++    surface_hib_dispregs_dump("post-rm-resume");
++    shd_nv = NULL;
+     /* iter74: did the RM resume (cold GSP-RM init + replay) change what was just written back? */
+     if (shc_have_data)
+     {
+--- src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c.bak-iter76	2026-12-04 20:26:01.909467851 -0500
++++ src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c	2026-12-04 22:22:00.481947053 -0500
+@@ -6097,6 +6097,7 @@
+  * surface-hib (iter55): send the recorded RM RPCs to the fresh GSP-RM
+  * (called right after a successful cold GSP_INIT at hibernate resume).
+  */
++extern void surface_hib_dispregs_dump(const char *tag); /* nv.c, iter76 */
+ NV_STATUS
+ kgspSurfaceHibReplay(OBJGPU *pGpu, KernelGsp *pKernelGsp)
+ {
+@@ -6119,6 +6120,7 @@
+         return NV_ERR_INVALID_STATE;
+     }
+ 
++    surface_hib_dispregs_dump("pre-replay");
+     osGetPerformanceCounter(&t0);
+     s_shRecReplaying = NV_TRUE;
+     _surfaceHibChanSave(pGpu);
+@@ -6219,6 +6221,7 @@
+     NV_PRINTF(LEVEL_ERROR, "surface-hib: rpcrec: PM-path controls not recorded so far: %llu (recpm=%d)\n", s_shRecPmSkipped, surface_hib_recpm);
+     kgspSurfaceHibChanDump(pGpu, "after-replay");
+     osGetPerformanceCounter(&t1);
++    surface_hib_dispregs_dump("post-replay");
+     NV_PRINTF(LEVEL_ERROR, "surface-hib: rpcrec: replay done status=0x%x sent=%u waited=%u same=%u mismatch=%u pollfail=%u in %llu ms, hInternal=%x/%x/%x\n",
+               st, nSent, nWaited, nSame, nMismatch, nPollFail, (t1 - t0) / 1000000ULL,
+               pGpu->hInternalClient, pGpu->hInternalDevice, pGpu->hInternalSubdevice);

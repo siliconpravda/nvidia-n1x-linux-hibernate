@@ -1,0 +1,119 @@
+--- ogkm-615.71.09/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c.bak-iter86	2026-12-04 22:22:00.481947053 -0500
++++ ogkm-615.71.09/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c	2026-12-05 00:32:13.206860922 -0500
+@@ -6098,13 +6098,65 @@
+  * (called right after a successful cold GSP_INIT at hibernate resume).
+  */
+ extern void surface_hib_dispregs_dump(const char *tag); /* nv.c, iter76 */
++/* iter86: which replayed RPC changes the head registers? + runtime skip list (control cmds) */
++extern int surface_hib_replaywatch; /* nv.c */
++extern unsigned int surface_hib_replayskip[16]; /* nv.c */
++extern unsigned int surface_hib_replayskip_n; /* nv.c */
++static const NvU32 s_shWatchReg[] = { 0x616544, 0x6165d8, 0x6165dc, 0x616528, 0x616664, 0x611848, 0x616534, 0x616510, 0x616540, 0x612070, 0x612078, 0x610050, 0x6107ac };
++#define SH_WATCH_N (sizeof(s_shWatchReg) / sizeof(s_shWatchReg[0]))
++static NvU32 s_shWatchVal[SH_WATCH_N];
++static NvU32 s_shWatchLag;
++static void _surfaceHibWatch(OBJGPU *pGpu, SURFACE_HIB_REC *q, NvU32 n, NvU32 status)
++{
++    NvU32 i, v, lag;
++    NvBool bChg = NV_FALSE;
++    if (surface_hib_replaywatch == 0)
++        return;
++    for (i = 0; i < SH_WATCH_N; i++)
++    {
++        v = GPU_REG_RD32(pGpu, s_shWatchReg[i]);
++        if ((q != NULL) && (v != s_shWatchVal[i]))
++        {
++            bChg = NV_TRUE;
++            NV_PRINTF(LEVEL_ERROR, "surface-hib: replaywatch #%u %06x: %08x -> %08x\n", n, s_shWatchReg[i], s_shWatchVal[i], v);
++        }
++        s_shWatchVal[i] = v;
++    }
++    // 616518 and 61651c count frames together until something stops the second one
++    lag = GPU_REG_RD32(pGpu, 0x616518) - GPU_REG_RD32(pGpu, 0x61651c);
++    if ((q != NULL) && ((lag > 1) != (s_shWatchLag > 1)))
++    {
++        bChg = NV_TRUE;
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: replaywatch #%u 61651c lag: %u -> %u\n", n, s_shWatchLag, lag);
++    }
++    s_shWatchLag = lag;
++    if (bChg || ((q != NULL) && (surface_hib_replaywatch >= 2) && ((q->cmd >> 16) == 0x73 || (q->cmd >> 16) == 0x5070 || q->cmd == 0x73 || q->cmd == 0x5070)))
++    {
++        NvU32 *w = (NvU32 *)q->data + (sizeof(rpc_message_header_v) / 4);
++        NvBool bW = (q->copyLen >= sizeof(rpc_message_header_v) + 64);
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: replaywatch #%u %s fn=%u cmd/class=0x%x hClient=%x hObject=%x hParent=%x len=%u status 0x%x (first 0x%x) req %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
++                  n, bChg ? "CHANGED BY" : "disp", q->func, q->cmd, q->hClient, q->hObject, q->hParent, q->length, status, q->status,
++                  bW ? w[0] : 0, bW ? w[1] : 0, bW ? w[2] : 0, bW ? w[3] : 0, bW ? w[4] : 0, bW ? w[5] : 0, bW ? w[6] : 0, bW ? w[7] : 0,
++                  bW ? w[8] : 0, bW ? w[9] : 0, bW ? w[10] : 0, bW ? w[11] : 0, bW ? w[12] : 0, bW ? w[13] : 0, bW ? w[14] : 0, bW ? w[15] : 0);
++    }
++}
++static NvBool _surfaceHibReplaySkip(SURFACE_HIB_REC *rec)
++{
++    NvU32 i;
++    if (rec->func != NV_VGPU_MSG_FUNCTION_GSP_RM_CONTROL)
++        return NV_FALSE;
++    for (i = 0; (i < surface_hib_replayskip_n) && (i < 16); i++)
++        if (surface_hib_replayskip[i] == rec->cmd)
++            return NV_TRUE;
++    return NV_FALSE;
++}
+ NV_STATUS
+ kgspSurfaceHibReplay(OBJGPU *pGpu, KernelGsp *pKernelGsp)
+ {
+     OBJRPC *pRpc = pKernelGsp->pRpc;
+     rpc_message_header_v *h = rpcGetVgpuMessageHeader(pRpc);
+     SURFACE_HIB_REC *rec, *r, *q;
+-    NvU32 nSent = 0, nWaited = 0, nPollFail = 0, nMismatch = 0, nSame = 0, nPrinted = 0, nPrintedCtl = 0;
++    NvU32 nSent = 0, nWaited = 0, nPollFail = 0, nMismatch = 0, nSame = 0, nPrinted = 0, nPrintedCtl = 0, nSkipped = 0;
+     NV_STATUS st = NV_OK;
+     NvU64 t0, t1;
+ 
+@@ -6136,9 +6188,20 @@
+         }
+         NV_PRINTF(LEVEL_ERROR, "surface-hib: probe: before replay status=0x%x after %u retries\n", pst, k - 1);
+     }
++    _surfaceHibWatch(pGpu, NULL, 0, 0);
+     for (rec = s_shRecHead; rec != NULL; rec = r)
+     {
+         r = rec;
++        if (_surfaceHibReplaySkip(rec))
++        {
++            // iter86: leave this control out (whole record incl. continuation parts)
++            do { r = r->pNext; } while ((r != NULL) && r->bCont);
++            nSkipped++;
++            if (nSkipped <= 40)
++                NV_PRINTF(LEVEL_ERROR, "surface-hib: replayskip: after #%u skipped cmd=0x%x hClient=%x hObject=%x\n",
++                          nSent, rec->cmd, rec->hClient, rec->hObject);
++            continue;
++        }
+         do
+         {
+             NvU32 seq = 0;
+@@ -6210,9 +6273,11 @@
+             {
+                 nSame++;
+             }
++            _surfaceHibWatch(pGpu, q, nSent, status);
+         }
+     }
+     st = NV_OK;
++    NV_PRINTF(LEVEL_ERROR, "surface-hib: replayskip: %u controls skipped (list of %u)\n", nSkipped, surface_hib_replayskip_n);
+ 
+ done:
+     _surfaceHibProbe(pGpu, "post", 40);
+--- ogkm-615.71.09/kernel-open/nvidia/nv.c.bak-iter86	2026-12-04 23:50:47.753957166 -0500
++++ ogkm-615.71.09/kernel-open/nvidia/nv.c	2026-12-05 00:32:13.207512641 -0500
+@@ -5761,6 +5761,14 @@
+ /* iter85: wide trace. Same time base as disptrace, but scans all four display
+  * register blocks (about 1 scan per ms) and logs every change, at most
+  * SHWT_PER_REG changes per register between two core channel PUT changes. */
++/* iter86 */
++int surface_hib_replaywatch = 2;
++module_param(surface_hib_replaywatch, int, 0644);
++MODULE_PARM_DESC(surface_hib_replaywatch, "surface-hib: 1=log the replayed RPC that changes a head register, 2=also log every display RPC (iter86)");
++unsigned int surface_hib_replayskip[16];
++unsigned int surface_hib_replayskip_n;
++module_param_array(surface_hib_replayskip, uint, &surface_hib_replayskip_n, 0644);
++MODULE_PARM_DESC(surface_hib_replayskip, "surface-hib: RM control cmds left out of the RPC replay (iter86)");
+ int surface_hib_widetrace = 1;
+ module_param(surface_hib_widetrace, int, 0644);
+ MODULE_PARM_DESC(surface_hib_widetrace, "surface-hib: 1=wide display register trace next to disptrace (iter85)");

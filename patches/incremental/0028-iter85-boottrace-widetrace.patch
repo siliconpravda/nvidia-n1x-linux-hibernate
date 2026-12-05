@@ -1,0 +1,178 @@
+--- kernel-open/nvidia/nv.c.bak-iter85	2026-12-04 23:17:26.694633699 -0500
++++ kernel-open/nvidia/nv.c	2026-12-04 23:50:47.753957166 -0500
+@@ -5756,11 +5756,101 @@
+ #define SHDT_MAX 6000
+ static struct shdt_ev { u64 t; u32 a, o, n; } *shdt_ev;
+ static volatile NvU32 *shdt_map;
++static u64 shdt_t0;
++
++/* iter85: wide trace. Same time base as disptrace, but scans all four display
++ * register blocks (about 1 scan per ms) and logs every change, at most
++ * SHWT_PER_REG changes per register between two core channel PUT changes. */
++int surface_hib_widetrace = 1;
++module_param(surface_hib_widetrace, int, 0644);
++MODULE_PARM_DESC(surface_hib_widetrace, "surface-hib: 1=wide display register trace next to disptrace (iter85)");
++static const struct { u32 base, len; } shwt_rg[] = {
++    { 0x610000, 0x800 }, { 0x611600, 0xa00 }, { 0x612000, 0x400 }, { 0x616000, 0x800 },
++};
++#define SHWT_WORDS ((0x800 + 0xa00 + 0x400 + 0x800) / 4)
++#define SHWT_MAX 24000
++#define SHWT_PER_REG 16
++static struct shdt_ev *shwt_ev;
++static u32 *shwt_last;
++static u8 *shwt_cnt;
++static int shwt_thread(void *arg)
++{
++    volatile NvU32 *map = shdt_map;
++    u64 t0 = shdt_t0, end = t0 + (u64)surface_hib_disptrace * 8000000000ULL, loops = 0;
++    unsigned int i, k, w, n = 0, dropped = 0, capped = 0;
++    u32 a, v, put, lastput;
++
++    w = 0;
++    for (i = 0; i < ARRAY_SIZE(shwt_rg); i++)
++        for (a = shwt_rg[i].base; a < shwt_rg[i].base + shwt_rg[i].len; a += 4)
++            shwt_last[w++] = map[a >> 2];
++    lastput = map[0x680000 >> 2];
++    while (ktime_get_ns() < end)
++    {
++        put = map[0x680000 >> 2];
++        if (put != lastput)
++        {
++            lastput = put;
++            memset(shwt_cnt, 0, SHWT_WORDS);
++        }
++        w = 0;
++        for (i = 0; i < ARRAY_SIZE(shwt_rg); i++)
++        {
++            for (a = shwt_rg[i].base; a < shwt_rg[i].base + shwt_rg[i].len; a += 4, w++)
++            {
++                v = map[a >> 2];
++                if (v == shwt_last[w])
++                    continue;
++                if (shwt_cnt[w] >= SHWT_PER_REG)
++                    capped++;
++                else if (n >= SHWT_MAX)
++                    dropped++;
++                else
++                {
++                    shwt_cnt[w]++;
++                    shwt_ev[n].t = ktime_get_ns() - t0;
++                    shwt_ev[n].a = a; shwt_ev[n].o = shwt_last[w]; shwt_ev[n].n = v;
++                    n++;
++                }
++                shwt_last[w] = v;
++            }
++        }
++        loops++;
++        usleep_range(20, 40);
++    }
++    msleep(3000);   /* let disptrace print first */
++    for (k = 0; k < n; k++)
++    {
++        printk(KERN_WARNING "NVRM: surface-hib: widetrace +%llu us %06x: %08x -> %08x\n",
++               (unsigned long long)(shwt_ev[k].t / 1000), shwt_ev[k].a, shwt_ev[k].o, shwt_ev[k].n);
++        if ((k & 63) == 63)
++            msleep(20);
++    }
++    printk(KERN_WARNING "NVRM: surface-hib: widetrace done: %u events, %u dropped, %u capped, %llu loops\n",
++           n, dropped, capped, (unsigned long long)loops);
++    kvfree(shwt_ev); kvfree(shwt_last); kvfree(shwt_cnt);
++    shwt_ev = NULL; shwt_last = NULL; shwt_cnt = NULL;
++    return 0;
++}
++static void surface_hib_widetrace_start(void)
++{
++    if (!surface_hib_widetrace || (shwt_ev != NULL))
++        return;
++    shwt_ev = kvmalloc_array(SHWT_MAX, sizeof(*shwt_ev), GFP_KERNEL);
++    shwt_last = kvmalloc_array(SHWT_WORDS, sizeof(u32), GFP_KERNEL);
++    shwt_cnt = kvzalloc(SHWT_WORDS, GFP_KERNEL);
++    if ((shwt_ev == NULL) || (shwt_last == NULL) || (shwt_cnt == NULL) ||
++        IS_ERR(kthread_run(shwt_thread, NULL, "surface-hib-wt")))
++    {
++        kvfree(shwt_ev); kvfree(shwt_last); kvfree(shwt_cnt);
++        shwt_ev = NULL; shwt_last = NULL; shwt_cnt = NULL;
++    }
++}
+ static int shdt_thread(void *arg)
+ {
+     u32 last[ARRAY_SIZE(shdt_addr)];
+     unsigned int i, n = 0, dropped = 0;
+-    u64 t0 = ktime_get_ns(), end = t0 + (u64)surface_hib_disptrace * 8000000000ULL, loops = 0;
++    u64 t0 = shdt_t0, end = t0 + (u64)surface_hib_disptrace * 8000000000ULL, loops = 0;
+     volatile NvU32 *map = shdt_map;
+ 
+     for (i = 0; i < ARRAY_SIZE(shdt_addr); i++)
+@@ -5808,12 +5898,33 @@
+     if (shdt_ev == NULL)
+         return;
+     shdt_map = (volatile NvU32 *)nv->regs->map;
++    shdt_t0 = ktime_get_ns();
+     if (IS_ERR(kthread_run(shdt_thread, NULL, "surface-hib-dt")))
+     {
+         kvfree(shdt_ev);
+         shdt_ev = NULL;
++        return;
+     }
++    surface_hib_widetrace_start();
++}
++
++/* iter85: nvkms calls this when it sets up the core channel outside of a resume
++ * (= normal boot), to trace the same UEFI-head takeover that never hangs there. */
++int surface_hib_boottrace = 1;
++module_param(surface_hib_boottrace, int, 0644);
++MODULE_PARM_DESC(surface_hib_boottrace, "surface-hib: 1=run disptrace/widetrace when nvkms sets up the core channel at boot (iter85)");
++void nvidia_surface_hib_boot_trace(void)
++{
++    nv_linux_state_t *nvl = nv_linux_devices;
++    static int done;
++
++    if (!surface_hib_boottrace || done || (nvl == NULL))
++        return;
++    done = 1;
++    printk(KERN_WARNING "NVRM: surface-hib: boot trace start\n");
++    surface_hib_disptrace_start(NV_STATE_PTR(nvl));
+ }
++EXPORT_SYMBOL(nvidia_surface_hib_boot_trace);
+ 
+ /* surface-hib iter81: the first nvkms core update after a hibernate resume shuts
+  * down the head UEFI lit.  Traces 79a (good) / 80a (bad) show the update always
+--- kernel-open/nvidia-modeset/nvidia-modeset-linux.c.bak-iter85	2026-12-04 23:17:26.694807299 -0500
++++ kernel-open/nvidia-modeset/nvidia-modeset-linux.c	2026-12-04 23:50:47.754131295 -0500
+@@ -791,6 +791,11 @@
+ {
+     nvidia_surface_hib_kick_report();
+ }
++extern void nvidia_surface_hib_boot_trace(void); /* iter85 */
++void nvkms_surface_hib_boot_trace(void)
++{
++    nvidia_surface_hib_boot_trace();
++}
+ 
+ void nvkms_yield(void)
+ {
+--- src/nvidia-modeset/src/nvkms-evo.c.bak-iter85	2026-12-04 21:22:14.437313020 -0500
++++ src/nvidia-modeset/src/nvkms-evo.c	2026-12-04 23:50:47.754345696 -0500
+@@ -5186,6 +5186,12 @@
+     }
+ 
+     nvSurfaceHibTraceStep("core channel set up, GetCapabilities");
++    {
++        extern NvU32 nvSurfaceHibKickArmed; /* surface-hib iter85: not in a resume = boot */
++        if (nvSurfaceHibKickArmed == 0) {
++            nvkms_surface_hib_boot_trace();
++        }
++    }
+     bRet = pDevEvo->hal->GetCapabilities(pDevEvo);
+ 
+     if (!bRet) {
+--- src/nvidia-modeset/os-interface/include/nvidia-modeset-os-interface.h.bak-iter85	2026-12-04 23:17:26.694906900 -0500
++++ src/nvidia-modeset/os-interface/include/nvidia-modeset-os-interface.h	2026-12-04 23:50:47.754186687 -0500
+@@ -163,6 +163,7 @@
+ void   nvkms_yield      (void);
+ void   nvkms_surface_hib_kick_sync(void);   /* surface-hib iter81 */
+ void   nvkms_surface_hib_kick_report(void);
++void   nvkms_surface_hib_boot_trace(void);  /* surface-hib iter85 */
+ void   nvkms_dump_stack (void);
+ NvBool nvkms_syncpt_op  (enum NvKmsSyncPtOp op,
+                          NvKmsSyncPtOpParams *params);

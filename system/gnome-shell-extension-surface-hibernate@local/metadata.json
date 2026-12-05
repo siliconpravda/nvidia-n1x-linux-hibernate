@@ -1,0 +1,7 @@
+{
+  "uuid": "surface-hibernate@local",
+  "name": "Surface Hibernate menu item",
+  "description": "Adds a Hibernate entry to the power menu in Quick Settings (runs systemctl hibernate).",
+  "shell-version": ["48", "49", "50", "51"],
+  "version": 1
+}

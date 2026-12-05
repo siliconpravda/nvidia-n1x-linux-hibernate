@@ -1,0 +1,46 @@
+--- nvkms-rm.c.bak-iter70	2026-12-04 20:39:21.992740160 -0500
++++ nvkms-rm.c	2026-12-04 20:39:21.999730300 -0500
+@@ -2600,6 +2600,11 @@
+     NV0073_CTRL_SYSTEM_GET_CONNECT_STATE_PARAMS params = { 0 };
+     NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
+     NvU32 ret;
++    /* surface-hib iter70: the vendor loop below has no bound; after a cold
++     * GSP-RM re-init (hibernate) RM can answer NOT_READY forever and the
++     * resume notifier never returns (hibsess65a, hibsess69a). */
++    NvU64 shStartTime = 0;
++    NvU32 shTries = 0;
+ 
+     if (pDevEvo->displaylessHw) {
+         return DisplaylessRmGetConnectedDpys(pDispEvo, dpyIdList);
+@@ -2627,6 +2632,17 @@
+             params.retryTimeMs = 20;
+         }
+ 
++        shTries++;
++        if (params.retryTimeMs > 0 &&
++            nvExceedsTimeoutUSec(pDevEvo, &shStartTime, 4000000)) {
++            nvEvoLogDisp(pDispEvo, EVO_LOG_ERROR,
++                         "surface-hib: GET_CONNECT_STATE not ready after "
++                         "%d tries (ret 0x%x retryTimeMs %d mask 0x%x): "
++                         "giving up", shTries, ret, params.retryTimeMs,
++                         nvDpyIdListToNvU32(dpyIdList));
++            break;
++        }
++
+         if (params.retryTimeMs > 0) {
+             nvkms_usleep(params.retryTimeMs * 1000);
+         } else {
+@@ -2634,6 +2650,13 @@
+         }
+     } while(params.retryTimeMs > 0);
+ 
++    if (shTries > 1) {
++        nvEvoLogDisp(pDispEvo, EVO_LOG_WARN,
++                     "surface-hib: GET_CONNECT_STATE took %d tries "
++                     "(ret 0x%x, mask 0x%x -> 0x%x)", shTries, ret,
++                     nvDpyIdListToNvU32(dpyIdList), params.displayMask);
++    }
++
+     if (ret == NVOS_STATUS_SUCCESS) {
+         return nvNvU32ToDpyIdList(params.displayMask);
+     } else {

@@ -1,0 +1,101 @@
+--- nv.c.bak-iter78	2026-12-04 22:48:49.818051075 -0500
++++ nv.c	2026-12-04 22:48:54.764483095 -0500
+@@ -5257,6 +5257,8 @@
+ #include <linux/io.h>
+ #include <linux/ktime.h>
+ #include <linux/libnvdimm.h>
++#include <linux/kthread.h>
++#include <linux/delay.h>
+ 
+ #define SHC_MAX_REGIONS 8
+ #define SHC_CHUNK_SIZE  (256ULL << 20)
+@@ -5738,6 +5740,81 @@
+     printk(KERN_WARNING "NVRM: surface-hib: dispregs[%s] done, %u lines\n", tag, lines);
+ }
+ 
++/* iter78: sample a few display registers at high rate while nvkms resumes (first core channel update),
++ * log every change with a timestamp. Good and bad resumes are identical up to that update, so the
++ * order of the supervisor/interrupt events is what has to be compared. */
++int surface_hib_disptrace = 1;
++module_param(surface_hib_disptrace, int, 0644);
++MODULE_PARM_DESC(surface_hib_disptrace, "surface-hib: N=trace display register changes for N*8 s after the RM resume (iter78), 0=off");
++static const u32 shdt_addr[] = {
++    0x610050, 0x610630, 0x610664, 0x6107a4, 0x6107a8, 0x6107ac, 0x611650, 0x611658,
++    0x611800, 0x611848, 0x61184c, 0x611850, 0x611854, 0x611858, 0x61185c, 0x611860, 0x611864, 0x611868,
++    0x611a00, 0x611c00, 0x611c30, 0x611d4c, 0x611db0, 0x611ec0, 0x611efc,
++    0x612054, 0x612070, 0x612074, 0x612078, 0x612200,
++    0x616318, 0x616510, 0x616534, 0x616540, 0x6165d8, 0x680000, 0x680004,
++};
++#define SHDT_MAX 6000
++static struct shdt_ev { u64 t; u32 a, o, n; } *shdt_ev;
++static volatile NvU32 *shdt_map;
++static int shdt_thread(void *arg)
++{
++    u32 last[ARRAY_SIZE(shdt_addr)];
++    unsigned int i, n = 0, dropped = 0;
++    u64 t0 = ktime_get_ns(), end = t0 + (u64)surface_hib_disptrace * 8000000000ULL, loops = 0;
++    volatile NvU32 *map = shdt_map;
++
++    for (i = 0; i < ARRAY_SIZE(shdt_addr); i++)
++    {
++        last[i] = map[shdt_addr[i] >> 2];
++        printk(KERN_WARNING "NVRM: surface-hib: disptrace start %06x = %08x\n", shdt_addr[i], last[i]);
++    }
++    while (ktime_get_ns() < end)
++    {
++        for (i = 0; i < ARRAY_SIZE(shdt_addr); i++)
++        {
++            u32 v = map[shdt_addr[i] >> 2];
++            if (v == last[i])
++                continue;
++            if (n < SHDT_MAX)
++            {
++                shdt_ev[n].t = ktime_get_ns() - t0;
++                shdt_ev[n].a = shdt_addr[i]; shdt_ev[n].o = last[i]; shdt_ev[n].n = v;
++                n++;
++            }
++            else
++                dropped++;
++            last[i] = v;
++        }
++        loops++;
++        usleep_range(20, 40);
++    }
++    for (i = 0; i < n; i++)
++    {
++        printk(KERN_WARNING "NVRM: surface-hib: disptrace +%llu us %06x: %08x -> %08x\n",
++               (unsigned long long)(shdt_ev[i].t / 1000), shdt_ev[i].a, shdt_ev[i].o, shdt_ev[i].n);
++        if ((i & 63) == 63)
++            msleep(20);
++    }
++    printk(KERN_WARNING "NVRM: surface-hib: disptrace done: %u events, %u dropped, %llu loops\n", n, dropped, (unsigned long long)loops);
++    kvfree(shdt_ev);
++    shdt_ev = NULL;
++    return 0;
++}
++static void surface_hib_disptrace_start(nv_state_t *nv)
++{
++    if (!surface_hib_disptrace || (nv == NULL) || (nv->regs == NULL) || (nv->regs->map == NULL) || (shdt_ev != NULL))
++        return;
++    shdt_ev = kvmalloc_array(SHDT_MAX, sizeof(*shdt_ev), GFP_KERNEL);
++    if (shdt_ev == NULL)
++        return;
++    shdt_map = (volatile NvU32 *)nv->regs->map;
++    if (IS_ERR(kthread_run(shdt_thread, NULL, "surface-hib-dt")))
++    {
++        kvfree(shdt_ev);
++        shdt_ev = NULL;
++    }
++}
++
+ int nv_pmops_restore(
+     struct device *dev
+ )
+@@ -5755,6 +5832,7 @@
+     surface_hib_dispregs_dump("pre-rm-resume");
+     status = nvidia_resume(dev, NV_PM_ACTION_RESUME);
+     surface_hib_dispregs_dump("post-rm-resume");
++    surface_hib_disptrace_start(shd_nv);
+     shd_nv = NULL;
+     /* iter74: did the RM resume (cold GSP-RM init + replay) change what was just written back? */
+     if (shc_have_data)

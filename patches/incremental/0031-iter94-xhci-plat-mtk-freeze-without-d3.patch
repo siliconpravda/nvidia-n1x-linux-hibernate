@@ -1,0 +1,131 @@
+--- a/drivers/usb/host/xhci-plat.c	2026-12-05 02:22:40.378099323 -0500
++++ b/drivers/usb/host/xhci-plat.c	2026-12-05 02:22:40.386329901 -0500
+@@ -594,7 +594,17 @@
+ }
+ EXPORT_SYMBOL_GPL(xhci_plat_remove);
+ 
+-static int xhci_plat_suspend_common(struct device *dev)
++/*
++ * surface-hib iter94: on MT8901 a Power Wrap D3 of the USB controllers powers
++ * the shared USB3/USB4 PHY down and nothing in Linux can set it up again (the
++ * boot firmware does that): after any D3 the USB3 MAC clock never comes back
++ * (IPPC STS1 bit 16), so the next freeze fails ("xHCI sleep failed") and a
++ * re-probe times out ("xHCI wait clocks timeout"). A hibernation freeze (image
++ * creation, and the loader kernel just before it jumps into the image) only has
++ * to quiesce the controller, so with lps == false the controller is stopped but
++ * left powered (no IPPC power-down, no D3).
++ */
++static int xhci_plat_suspend_common(struct device *dev, bool lps)
+ {
+ 	struct usb_hcd	*hcd = dev_get_drvdata(dev);
+ 	struct xhci_hcd	*xhci = hcd_to_xhci(hcd);
+@@ -620,7 +630,9 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	if (priv->is_mtk_v2) {
++	if (priv->is_mtk_v2 && !lps) {
++		dev_info(dev, "surface-hib: freeze without low-power entry (no D3)\n");
++	} else if (priv->is_mtk_v2) {
+ 		ret = xhci_mtk_enter_lps(xhci);
+ 		if (ret) {
+ 			rollback_ret = xhci_resume(xhci, false, false);
+@@ -652,15 +664,20 @@
+ 		return 0;
+ 	}
+ 
+-	return xhci_plat_suspend_common(dev);
++	return xhci_plat_suspend_common(dev, true);
+ }
+ 
+ static int xhci_plat_freeze(struct device *dev)
+ {
+-	return xhci_plat_suspend_common(dev);
++	return xhci_plat_suspend_common(dev, false);
++}
++
++static int xhci_plat_poweroff(struct device *dev)
++{
++	return xhci_plat_suspend_common(dev, true);
+ }
+ 
+-static int xhci_plat_resume_common(struct device *dev, bool power_lost)
++static int xhci_plat_resume_common(struct device *dev, bool power_lost, bool lps)
+ {
+ 	struct usb_hcd	*hcd = dev_get_drvdata(dev);
+ 	struct xhci_plat_priv *priv = hcd_to_xhci_priv(hcd);
+@@ -679,7 +696,9 @@
+ 		}
+ 	}
+ 
+-	if (priv->is_mtk_v2) {
++	if (priv->is_mtk_v2 && !lps) {
++		dev_info(dev, "surface-hib: thaw without low-power exit\n");
++	} else if (priv->is_mtk_v2) {
+ 		ret = xhci_mtk_exit_lps(xhci);
+ 		if (ret)
+ 			goto hc_inaccessible;
+@@ -738,17 +757,22 @@
+ 		return 0;
+ 	}
+ 
+-	return xhci_plat_resume_common(dev, false);
++	return xhci_plat_resume_common(dev, false, true);
+ }
+ 
+ static int xhci_plat_thaw(struct device *dev)
+ {
+-	return xhci_plat_resume_common(dev, false);
++	return xhci_plat_resume_common(dev, false, false);
+ }
+ 
+ static int xhci_plat_restore(struct device *dev)
+ {
+-	return xhci_plat_resume_common(dev, true);
++	/*
++	 * The loader kernel left the controller powered (D0). D0 + local
++	 * register setup again is harmless and covers a loader kernel that
++	 * runs the old module.
++	 */
++	return xhci_plat_resume_common(dev, true, true);
+ }
+ 
+ static int __maybe_unused xhci_plat_runtime_suspend(struct device *dev)
+@@ -789,7 +813,7 @@
+ 	.resume = pm_sleep_ptr(xhci_plat_resume),
+ 	.freeze = pm_sleep_ptr(xhci_plat_freeze),
+ 	.thaw = pm_sleep_ptr(xhci_plat_thaw),
+-	.poweroff = pm_sleep_ptr(xhci_plat_freeze),
++	.poweroff = pm_sleep_ptr(xhci_plat_poweroff),
+ 	.restore = pm_sleep_ptr(xhci_plat_restore),
+ 
+ 	SET_RUNTIME_PM_OPS(xhci_plat_runtime_suspend,
+--- a/drivers/usb/host/xhci-mtk-v2.c	2026-12-05 02:20:30.062036662 -0500
++++ b/drivers/usb/host/xhci-mtk-v2.c	2026-12-05 02:20:30.091330953 -0500
+@@ -600,8 +600,25 @@
+ 		check_val |= STS1_U3_MAC_RST;
+ 
+ 	status = usb_read_poll_timeout(ibase, IPPC_IP_PW_STS1, check_val, U3_CLK_WAIT_MS);
+-	if (status)
++	if (status) {
++		int ms;
++
+ 		dev_warn(priv->dev, " xHCI wait clocks timeout\n");
++		/* surface-hib iter94 (diagnostics): which bit is missing, and does it come later? */
++		dev_warn(priv->dev, "surface-hib: ippc sts1=%08x want=%08x ctrl0=%08x ctrl1=%08x ctrl2=%08x u3p0=%08x u2p0=%08x ck=%08x\n",
++			 usb_read(ibase, IPPC_IP_PW_STS1), check_val,
++			 usb_read(ibase, IPPC_IP_PW_CTRL0), usb_read(ibase, IPPC_IP_PW_CTRL1),
++			 usb_read(ibase, IPPC_IP_PW_CTRL2), usb_read(ibase, IPPC_U3_CTRL(0)),
++			 usb_read(ibase, IPPC_U2_CTRL(0)), usb_read(ibase, IPPC_CSR_CK_CTRL));
++		for (ms = 0; ms < 1000; ms += 10) {
++			if (!usb_read_poll_timeout(ibase, IPPC_IP_PW_STS1, check_val, 10)) {
++				status = 0;
++				break;
++			}
++		}
++		dev_warn(priv->dev, "surface-hib: ippc after +%d ms: sts1=%08x status=%d\n",
++			 ms, usb_read(ibase, IPPC_IP_PW_STS1), status);
++	}
+ 
+ 	return status;
+ }
