@@ -1,6 +1,9 @@
-# Waking a GPU that forgets everything
+# Claude Fable 5.2 reverse-engineering session: fixing Linux hibernate on the NVIDIA N1X driver and GPU firmware
 
-**Linux hibernate on the NVIDIA N1X Surface laptop: 100 autonomous debugging iterations, a reverse-engineered firmware resume path, and the patches that make it work**
+**Waking a GPU that forgets everything.** A real, unedited record of an AI agent (Claude Fable 5.2
+in Claude Code) reverse engineering the NVIDIA GPU firmware's resume path and patching the open
+NVIDIA driver and the Linux kernel until hibernate worked on an ARM64 Surface laptop: 100 autonomous
+iterations over three days, directed by the laptop's owner.
 
 This repository documents how hibernate (suspend to disk) was made to work on Linux on an ARM64
 Surface laptop with the NVIDIA N1X SoC and its integrated GB20B GPU, a machine on which it did not
