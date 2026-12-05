@@ -1,4 +1,4 @@
-# Fable 5.2 reverse engineering the NVIDIA driver to fix Linux hibernate on N1X: DONE
+# Fable 5.2 reverse engineering the NVIDIA driver to fix Linux hibernate on the Microsoft Surface Laptop Ultra (NVIDIA RTX Spark N1X): DONE
 
 **Waking a GPU that forgets everything.** The real record of an AI agent (Claude Fable 5.2
 in Claude Code) reverse engineering the NVIDIA GPU firmware's resume path and patching the open
@@ -119,7 +119,8 @@ later replaced), six kernel rebuilds. The counting rules are in docs/HISTORY.md.
 
 | | |
 |---|---|
-| Machine | Microsoft Surface Laptop Ultra, ARM64, NVIDIA N1X SoC, integrated GB20B GPU ("zero framebuffer": no dedicated video memory) |
+| Machine | Microsoft Surface Laptop Ultra (SKU `Surface_Laptop_Ultra_2115`), ARM64, 20 CPU cores, 64 GB RAM class (60 GiB visible), NVIDIA N1X SoC |
+| GPU | NVIDIA RTX Spark N1X (6144-core Blackwell RTX GPU), chip name GB20B, PCI ID `10de:2e03`, integrated ("zero framebuffer": no dedicated video memory) |
 | Software | Ubuntu, kernel 7.0.14 (`linux-nvidia` 7.0.0-1025.26), NVIDIA open kernel modules 615.71.09, GNOME on Wayland |
 | What works | `systemctl hibernate`, GNOME power-menu item, lid close; real power-off; resume with the same desktop session, GPU clients (3D, compositor), Wi-Fi, USB, audio; several cycles in one boot |
 | Measured | image write about 6 s for 6.7 GB (1.9 GB after compression); a 2.5 hour power-off resumed correctly |
