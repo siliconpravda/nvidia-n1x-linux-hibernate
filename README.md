@@ -1,4 +1,4 @@
-# Claude Fable 5.2 reverse-engineering session: fixing Linux hibernate on the NVIDIA N1X driver and GPU firmware
+# Fable 5.2 reverse engineering the NVIDIA driver to fix Linux hibernate on N1X: DONE
 
 **Waking a GPU that forgets everything.** The real record of an AI agent (Claude Fable 5.2
 in Claude Code) reverse engineering the NVIDIA GPU firmware's resume path and patching the open
