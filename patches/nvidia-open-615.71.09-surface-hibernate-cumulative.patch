@@ -1,6 +1,6 @@
 diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a' -x '*.d' -x modules.order -x Module.symvers -x '*.bak*' -x '*.orig' -x '*.rej' -x 'conftest*' -x '*.o_binary' -x '.*' -x nv_compiler.h -x current_tracer -x set_ftrace_filter -x trace -x tracing_on a/open-gpu-kernel-modules-615.71.09/kernel-open/nvidia/nv.c b/open-gpu-kernel-modules-615.71.09/kernel-open/nvidia/nv.c
---- a/open-gpu-kernel-modules-615.71.09/kernel-open/nvidia/nv.c
-+++ b/open-gpu-kernel-modules-615.71.09/kernel-open/nvidia/nv.c
+--- a/open-gpu-kernel-modules-615.71.09/kernel-open/nvidia/nv.c	2026-09-09 14:55:37.000000000 -0400
++++ b/open-gpu-kernel-modules-615.71.09/kernel-open/nvidia/nv.c	2026-12-07 16:47:54.856269359 -0500
 @@ -118,6 +118,42 @@
  
  MODULE_LICENSE("Dual MIT/GPL");
@@ -449,7 +449,7 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
  
      return (status == NV_OK) ? 0 : -EIO;
  }
-@@ -5218,16 +5623,453 @@
+@@ -5218,16 +5623,463 @@
      return 0;
  }
  
@@ -465,6 +465,16 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
 +int surface_hib_recpm = 1;
 +module_param(surface_hib_recpm, int, 0644);
 +MODULE_PARM_DESC(surface_hib_recpm, "surface-hib: 1=do not record control RPCs sent inside the RM suspend/resume code path (iter66), 0=record them (old)");
++/* iter101: RPC recorder state, read-only; surface-hibernate refuses to hibernate when broken=1 */
++int surface_hib_rec_broken = 0;
++module_param(surface_hib_rec_broken, int, 0444);
++MODULE_PARM_DESC(surface_hib_rec_broken, "surface-hib: 1 = RPC record overflowed, a hibernate resume would lose the GPU state");
++unsigned int surface_hib_rec_kb = 0;
++module_param(surface_hib_rec_kb, uint, 0444);
++MODULE_PARM_DESC(surface_hib_rec_kb, "surface-hib: RPC record size in KiB (limit 1048576)");
++unsigned int surface_hib_rec_live = 0;
++module_param(surface_hib_rec_live, uint, 0444);
++MODULE_PARM_DESC(surface_hib_rec_live, "surface-hib: RPC records kept");
 +int surface_hib_fifotoggle = 0;
 +module_param(surface_hib_fifotoggle, int, 0644);
 +MODULE_PARM_DESC(surface_hib_fifotoggle, "surface-hib: cold state load: 0=skip the FIFO scheduling toggle (iter64), 1=send it");
@@ -903,7 +913,7 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
  int nv_pmops_poweroff(
      struct device *dev
  )
-@@ -5235,6 +6077,72 @@
+@@ -5235,6 +6087,72 @@
      return 0;
  }
  
@@ -977,8 +987,8 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
  nvidia_transition_dynamic_power(
      struct device *dev,
 diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a' -x '*.d' -x modules.order -x Module.symvers -x '*.bak*' -x '*.orig' -x '*.rej' -x 'conftest*' -x '*.o_binary' -x '.*' -x nv_compiler.h -x current_tracer -x set_ftrace_filter -x trace -x tracing_on a/open-gpu-kernel-modules-615.71.09/kernel-open/nvidia/nv-pci.c b/open-gpu-kernel-modules-615.71.09/kernel-open/nvidia/nv-pci.c
---- a/open-gpu-kernel-modules-615.71.09/kernel-open/nvidia/nv-pci.c
-+++ b/open-gpu-kernel-modules-615.71.09/kernel-open/nvidia/nv-pci.c
+--- a/open-gpu-kernel-modules-615.71.09/kernel-open/nvidia/nv-pci.c	2026-09-09 14:55:37.000000000 -0400
++++ b/open-gpu-kernel-modules-615.71.09/kernel-open/nvidia/nv-pci.c	2026-12-04 13:30:28.725751675 -0500
 @@ -2962,6 +2962,8 @@
      nv_pci_remove_helper(pci_dev, true);
  }
@@ -1009,8 +1019,8 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
      nv_pci_tegra_unregister_devfreq(pci_dev);
  #endif
 diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a' -x '*.d' -x modules.order -x Module.symvers -x '*.bak*' -x '*.orig' -x '*.rej' -x 'conftest*' -x '*.o_binary' -x '.*' -x nv_compiler.h -x current_tracer -x set_ftrace_filter -x trace -x tracing_on a/open-gpu-kernel-modules-615.71.09/kernel-open/nvidia-modeset/nvidia-modeset-linux.c b/open-gpu-kernel-modules-615.71.09/kernel-open/nvidia-modeset/nvidia-modeset-linux.c
---- a/open-gpu-kernel-modules-615.71.09/kernel-open/nvidia-modeset/nvidia-modeset-linux.c
-+++ b/open-gpu-kernel-modules-615.71.09/kernel-open/nvidia-modeset/nvidia-modeset-linux.c
+--- a/open-gpu-kernel-modules-615.71.09/kernel-open/nvidia-modeset/nvidia-modeset-linux.c	2026-09-09 14:55:37.000000000 -0400
++++ b/open-gpu-kernel-modules-615.71.09/kernel-open/nvidia-modeset/nvidia-modeset-linux.c	2026-12-04 23:50:47.754131295 -0500
 @@ -780,6 +780,23 @@
      return 0;
  }
@@ -1036,8 +1046,8 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
  {
      schedule();
 diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a' -x '*.d' -x modules.order -x Module.symvers -x '*.bak*' -x '*.orig' -x '*.rej' -x 'conftest*' -x '*.o_binary' -x '.*' -x nv_compiler.h -x current_tracer -x set_ftrace_filter -x trace -x tracing_on a/open-gpu-kernel-modules-615.71.09/src/nvidia/arch/nvalloc/unix/src/dynamic-power.c b/open-gpu-kernel-modules-615.71.09/src/nvidia/arch/nvalloc/unix/src/dynamic-power.c
---- a/open-gpu-kernel-modules-615.71.09/src/nvidia/arch/nvalloc/unix/src/dynamic-power.c
-+++ b/open-gpu-kernel-modules-615.71.09/src/nvidia/arch/nvalloc/unix/src/dynamic-power.c
+--- a/open-gpu-kernel-modules-615.71.09/src/nvidia/arch/nvalloc/unix/src/dynamic-power.c	2026-09-09 14:55:37.000000000 -0400
++++ b/open-gpu-kernel-modules-615.71.09/src/nvidia/arch/nvalloc/unix/src/dynamic-power.c	2026-12-04 11:26:11.150931487 -0500
 @@ -93,6 +93,8 @@
  #include <ctrl/ctrl2080/ctrl2080unix.h>
  #include <gpu/timer/objtmr.h>
@@ -1078,8 +1088,8 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
                          // applied during gc6 exit.
                          //
 diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a' -x '*.d' -x modules.order -x Module.symvers -x '*.bak*' -x '*.orig' -x '*.rej' -x 'conftest*' -x '*.o_binary' -x '.*' -x nv_compiler.h -x current_tracer -x set_ftrace_filter -x trace -x tracing_on a/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/fifo/kernel_fifo_init.c b/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/fifo/kernel_fifo_init.c
---- a/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/fifo/kernel_fifo_init.c
-+++ b/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/fifo/kernel_fifo_init.c
+--- a/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/fifo/kernel_fifo_init.c	2026-09-09 14:55:37.000000000 -0400
++++ b/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/fifo/kernel_fifo_init.c	2026-12-04 20:12:19.987305478 -0500
 @@ -84,8 +84,23 @@
          (IS_GSP_CLIENT(pGpu) && (flags & GPU_STATE_FLAGS_PM_TRANSITION)))
      {
@@ -1105,8 +1115,8 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
                           NV2080_CTRL_CMD_INTERNAL_FIFO_TOGGLE_ACTIVE_CHANNEL_SCHEDULING,
                           &fifoToggleActiveChannelSchedulingParam,
 diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a' -x '*.d' -x modules.order -x Module.symvers -x '*.bak*' -x '*.orig' -x '*.rej' -x 'conftest*' -x '*.o_binary' -x '.*' -x nv_compiler.h -x current_tracer -x set_ftrace_filter -x trace -x tracing_on a/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/gpu.c b/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/gpu.c
---- a/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/gpu.c
-+++ b/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/gpu.c
+--- a/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/gpu.c	2026-09-09 14:55:37.000000000 -0400
++++ b/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/gpu.c	2026-12-04 19:40:51.974490881 -0500
 @@ -2691,6 +2691,18 @@
          //            is simply unsupported
          if (rmStatus == NV_ERR_NOT_SUPPORTED)
@@ -1143,8 +1153,8 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
          {
              _gpuStatePostLoadEngineFailureStore(
 diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a' -x '*.d' -x modules.order -x Module.symvers -x '*.bak*' -x '*.orig' -x '*.rej' -x 'conftest*' -x '*.o_binary' -x '.*' -x nv_compiler.h -x current_tracer -x set_ftrace_filter -x trace -x tracing_on a/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/gpu_suspend.c b/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/gpu_suspend.c
---- a/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/gpu_suspend.c
-+++ b/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/gpu_suspend.c
+--- a/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/gpu_suspend.c	2026-09-09 14:55:37.000000000 -0400
++++ b/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/gpu_suspend.c	2026-12-04 20:12:19.987508244 -0500
 @@ -67,6 +67,114 @@
  // XXX Needs to be further cleaned up. No new code should be placed in this
  // routine. Please use the per-engine StateLoad() and StateUnload() routines
@@ -1370,8 +1380,8 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
      {
          OS_POWER_ASSERT_OR_BUGCHECK(pGpu, 0x93);
 diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a' -x '*.d' -x modules.order -x Module.symvers -x '*.bak*' -x '*.orig' -x '*.rej' -x 'conftest*' -x '*.o_binary' -x '.*' -x nv_compiler.h -x current_tracer -x set_ftrace_filter -x trace -x tracing_on a/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/gsp/arch/hopper/kernel_gsp_gh100.c b/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/gsp/arch/hopper/kernel_gsp_gh100.c
---- a/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/gsp/arch/hopper/kernel_gsp_gh100.c
-+++ b/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/gsp/arch/hopper/kernel_gsp_gh100.c
+--- a/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/gsp/arch/hopper/kernel_gsp_gh100.c	2026-09-09 14:55:37.000000000 -0400
++++ b/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/gsp/arch/hopper/kernel_gsp_gh100.c	2026-12-04 19:40:46.062254646 -0500
 @@ -930,6 +930,38 @@
   * @return NV_OK if GSP-RM RISCV boot was successful.
   *         Appropriate NV_ERR_xxx value otherwise.
@@ -1477,8 +1487,8 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
      {
          NV_ASSERT_OK_OR_RETURN(kgspWaitForRmResumeDone(pGpu, pKernelGsp));
 diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a' -x '*.d' -x modules.order -x Module.symvers -x '*.bak*' -x '*.orig' -x '*.rej' -x 'conftest*' -x '*.o_binary' -x '.*' -x nv_compiler.h -x current_tracer -x set_ftrace_filter -x trace -x tracing_on a/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/gsp/arch/turing/kernel_gsp_tu102.c b/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/gsp/arch/turing/kernel_gsp_tu102.c
---- a/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/gsp/arch/turing/kernel_gsp_tu102.c
-+++ b/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/gsp/arch/turing/kernel_gsp_tu102.c
+--- a/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/gsp/arch/turing/kernel_gsp_tu102.c	2026-09-09 14:55:37.000000000 -0400
++++ b/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/gsp/arch/turing/kernel_gsp_tu102.c	2026-12-04 12:43:50.270401471 -0500
 @@ -1157,6 +1157,14 @@
  
      gspfwSRMeta.sysmemAddrOfSuspendResumeData = memdescGetPhysAddr(pKernelGsp->pSRRadix3Descriptor, AT_GPU, 0);
@@ -1495,8 +1505,8 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
      NV_ASSERT_OK_OR_GOTO(nvStatus,
                           memdescCreate(&pKernelGsp->pSRMetaDescriptor,
 diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a' -x '*.d' -x modules.order -x Module.symvers -x '*.bak*' -x '*.orig' -x '*.rej' -x 'conftest*' -x '*.o_binary' -x '.*' -x nv_compiler.h -x current_tracer -x set_ftrace_filter -x trace -x tracing_on a/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c b/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
---- a/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
-+++ b/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
+--- a/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c	2026-09-09 14:55:37.000000000 -0400
++++ b/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c	2026-12-07 16:47:44.189117197 -0500
 @@ -33,6 +33,10 @@
  #include "kernel/diagnostics/nv_debug_dump.h"
  #include "kernel/gpu/subdevice/subdevice.h"
@@ -1520,7 +1530,7 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
  #include "ctrl/ctrl2080/ctrl2080nvd.h"
  #include "liblogdecode.h"
  #include "libelf.h"
-@@ -521,6 +530,367 @@
+@@ -521,6 +530,403 @@
      return bSync ? _kgspRpcRecvPoll(pGpu, pRpc, func, sequence) : NV_OK;
  }
  
@@ -1553,10 +1563,11 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
 +    NvU8  bWaited;
 +    NvU32 length;
 +    NvU32 copyLen; /* iter60: bytes really sent (whole queue elements), >= length */
++    NvU32 storeLen; /* iter101: bytes kept in data[] (controls: length; rest sent as zeros) */
 +    NvU8  data[];
 +} SURFACE_HIB_REC;
 +
-+#define SURFACE_HIB_REC_MAX_BYTES (192ULL * 1024 * 1024)
++#define SURFACE_HIB_REC_MAX_BYTES (1024ULL * 1024 * 1024) /* iter101: was 192 MiB of 4 KiB elements, full after ~20 h of desktop use */
 +#define SURFACE_HIB_SET_MAX       2048
 +
 +static SURFACE_HIB_REC *s_shRecHead;
@@ -1571,6 +1582,18 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
 +static NvBool s_shRecReplaying;
 +static NvU64  s_shRecPmSkipped;
 +extern int surface_hib_recpm; /* nv.c */
++/* iter101: read-only state for user space (nv.c module params) */
++extern int surface_hib_rec_broken;
++extern unsigned int surface_hib_rec_kb;
++extern unsigned int surface_hib_rec_live;
++static NvU32 s_shRecNextStats = 16384;
++void kgspSurfaceHibRecStats(OBJGPU *pGpu, const char *tag);
++static void _surfaceHibRecExport(void)
++{
++    surface_hib_rec_broken = s_shRecBroken ? 1 : 0;
++    surface_hib_rec_kb = (unsigned int)(s_shRecBytes >> 10);
++    surface_hib_rec_live = s_shRecLive;
++}
 +static NvBool s_shLastRecorded;
 +static NvU32  s_shSet[SURFACE_HIB_SET_MAX];
 +
@@ -1578,7 +1601,7 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
 +{
 +    if (r->pPrev) r->pPrev->pNext = r->pNext; else s_shRecHead = r->pNext;
 +    if (r->pNext) r->pNext->pPrev = r->pPrev; else s_shRecTail = r->pPrev;
-+    s_shRecBytes -= r->copyLen;
++    s_shRecBytes -= r->storeLen;
 +    s_shRecLive--;
 +    s_shRecPruned++;
 +    portMemFree(r);
@@ -1598,6 +1621,7 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
 +    NvU32 cnt = 0;
 +
 +    s_shRecFrees++;
++    _surfaceHibRecExport();
 +    if ((hObject != 0) && (hObject != hClient))
 +    {
 +        s_shSet[cnt++] = hObject;
@@ -1645,7 +1669,7 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
 +        return NV_FALSE;
 +    rh = (rpc_message_header_v *)pAlloc->data;
 +    a = (rpc_gsp_rm_alloc_v03_00 *)rh->rpc_message_data;
-+    if (pAlloc->copyLen < sizeof(*rh) + sizeof(*a) + sizeof(NvU32))
++    if (pAlloc->storeLen < sizeof(*rh) + sizeof(*a) + sizeof(NvU32))
 +        return NV_FALSE;
 +    if (*(NvU32 *)a->params != 0x3 /* NV_VASPACE_ALLOCATION_INDEX_GPU_DEVICE */)
 +        return NV_FALSE;
@@ -1670,6 +1694,7 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
 +    SURFACE_HIB_REC t;
 +    NvBool bWasRecorded = s_shLastRecorded;
 +    NvU32 copyLen;
++    NvU32 storeLen;
 +
 +    s_shLastRecorded = NV_FALSE;
 +    if ((surface_hib_rpcrec == 0) || s_shRecReplaying || s_shRecBroken)
@@ -1794,18 +1819,31 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
 +        return;
 +    }
 +
-+    if (s_shRecBytes + copyLen > SURFACE_HIB_REC_MAX_BYTES)
++    //
++    // iter101: a control carries all its params inside h->length (rpcRmApiControl_GSP:
++    // rpc_params_size = sizeof(rpc_gsp_rm_control) + paramsSize); only GSP_RM_ALLOC
++    // needs the whole queue element (iter60). Keep just the real bytes of a control,
++    // the replay sends the rest of the element as zeros.
++    //
++    storeLen = copyLen;
++    if ((h->function == NV_VGPU_MSG_FUNCTION_GSP_RM_CONTROL) && (h->length < copyLen))
++        storeLen = h->length;
++
++    if (s_shRecBytes + storeLen > SURFACE_HIB_REC_MAX_BYTES)
 +    {
 +        s_shRecBroken = NV_TRUE;
 +        NV_PRINTF(LEVEL_ERROR, "surface-hib: rpcrec: over %llu bytes, recording stopped (no replay)\n",
 +                  (NvU64)SURFACE_HIB_REC_MAX_BYTES);
++        kgspSurfaceHibRecStats(pGpu, "full");
++        _surfaceHibRecExport();
 +        return;
 +    }
-+    r = portMemAllocNonPaged(sizeof(*r) + copyLen);
++    r = portMemAllocNonPaged(sizeof(*r) + storeLen);
 +    if (r == NULL)
 +    {
 +        s_shRecBroken = NV_TRUE;
 +        NV_PRINTF(LEVEL_ERROR, "surface-hib: rpcrec: out of memory, recording stopped (no replay)\n");
++        _surfaceHibRecExport();
 +        return;
 +    }
 +    *r = t;
@@ -1813,14 +1851,22 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
 +    r->seq = h->sequence;
 +    r->length = h->length;
 +    r->copyLen = copyLen;
-+    portMemCopy(r->data, copyLen, h, copyLen);
++    r->storeLen = storeLen;
++    portMemCopy(r->data, storeLen, h, storeLen);
 +    r->pNext = NULL;
 +    r->pPrev = s_shRecTail;
 +    if (s_shRecTail) s_shRecTail->pNext = r; else s_shRecHead = r;
 +    s_shRecTail = r;
-+    s_shRecBytes += r->copyLen;
++    s_shRecBytes += r->storeLen;
 +    s_shRecLive++;
 +    s_shLastRecorded = NV_TRUE;
++    _surfaceHibRecExport();
++    // iter101: show what keeps growing (the record only shrinks when objects are freed)
++    if (s_shRecLive >= s_shRecNextStats)
++    {
++        s_shRecNextStats = s_shRecLive + 16384;
++        kgspSurfaceHibRecStats(pGpu, "grow");
++    }
 +}
 +
 +static void _surfaceHibRecordResult(OBJRPC *pRpc, NvU32 expectedSequence, NV_STATUS pollStatus)
@@ -1852,7 +1898,7 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
 +
 +void kgspSurfaceHibRecStats(OBJGPU *pGpu, const char *tag)
 +{
-+    struct { NvU32 func; NvU32 cmd; NvU32 n; NvU64 bytes; } top[48];
++    static struct { NvU32 func; NvU32 cmd; NvU32 n; NvU64 bytes; } top[512]; /* iter101: was 48 on the stack, hid most types */
 +    SURFACE_HIB_REC *r;
 +    NvU32 nTop = 0, i, k;
 +
@@ -1867,13 +1913,13 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
 +            if ((top[i].func == r->func) && (top[i].cmd == r->cmd)) break;
 +        if (i == nTop)
 +        {
-+            if (nTop == 48) continue;
++            if (nTop == 512) continue;
 +            top[i].func = r->func; top[i].cmd = r->cmd; top[i].n = 0; top[i].bytes = 0;
 +            nTop++;
 +        }
-+        top[i].n++; top[i].bytes += r->copyLen;
++        top[i].n++; top[i].bytes += r->storeLen;
 +    }
-+    for (k = 0; k < 16; k++)
++    for (k = 0; k < 24; k++)
 +    {
 +        NvU32 best = 0xffffffff;
 +        for (i = 0; i < nTop; i++)
@@ -1888,7 +1934,7 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
  static NV_STATUS
  _kgspRpcSendMessage
  (
-@@ -536,6 +906,8 @@
+@@ -536,6 +942,8 @@
      else
          vgpuHeader->sequence = 0;
  
@@ -1897,7 +1943,7 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
      return kgspSendRpc(pGpu, GPU_GET_KERNEL_GSP(pGpu), NVDM_TYPE_RM_RPC, vgpuHeader->length, NV_FALSE);
  }
  
-@@ -3262,7 +3634,9 @@
+@@ -3262,7 +3670,9 @@
      NvU32   expectedSequence
  )
  {
@@ -1908,7 +1954,7 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
  }
  
  /*!
-@@ -5300,6 +5674,625 @@
+@@ -5300,6 +5710,627 @@
      return status;
  }
  
@@ -2371,7 +2417,7 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
 +    if (bChg || ((q != NULL) && (surface_hib_replaywatch >= 2) && ((q->cmd >> 16) == 0x73 || (q->cmd >> 16) == 0x5070 || q->cmd == 0x73 || q->cmd == 0x5070)))
 +    {
 +        NvU32 *w = (NvU32 *)q->data + (sizeof(rpc_message_header_v) / 4);
-+        NvBool bW = (q->copyLen >= sizeof(rpc_message_header_v) + 64);
++        NvBool bW = (q->storeLen >= sizeof(rpc_message_header_v) + 64);
 +        NV_PRINTF(LEVEL_ERROR, "surface-hib: replaywatch #%u %s fn=%u cmd/class=0x%x hClient=%x hObject=%x hParent=%x len=%u status 0x%x (first 0x%x) req %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
 +                  n, bChg ? "CHANGED BY" : "disp", q->func, q->cmd, q->hClient, q->hObject, q->hParent, q->length, status, q->status,
 +                  bW ? w[0] : 0, bW ? w[1] : 0, bW ? w[2] : 0, bW ? w[3] : 0, bW ? w[4] : 0, bW ? w[5] : 0, bW ? w[6] : 0, bW ? w[7] : 0,
@@ -2443,7 +2489,9 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
 +        do
 +        {
 +            NvU32 seq = 0;
-+            portMemCopy(h, r->copyLen, r->data, r->copyLen);
++            portMemCopy(h, r->storeLen, r->data, r->storeLen);
++            if (r->copyLen > r->storeLen)
++                portMemSet((NvU8 *)h + r->storeLen, 0, r->copyLen - r->storeLen);
 +            st = _kgspRpcSendMessage(pGpu, pRpc, r->bHasSeq ? &seq : NULL);
 +            r->seq = seq;
 +            if (st != NV_OK)
@@ -2485,16 +2533,16 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
 +                NV_PRINTF(LEVEL_ERROR, "surface-hib: rpcrec: seq #%u fn=%u cmd/class=0x%x hClient=%x hObject=%x hParent=%x len=%u cont=%d: result 0x%x status 0x%x (first 0x%x 0x%x) req %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
 +                          nSent, q->func, q->cmd, q->hClient, q->hObject, q->hParent, q->length, (int)q->bCont,
 +                          result, status, q->result, q->status,
-+                          (q->copyLen >= sizeof(*h) + 80) ? w[0] : 0, (q->copyLen >= sizeof(*h) + 80) ? w[1] : 0,
-+                          (q->copyLen >= sizeof(*h) + 80) ? w[2] : 0, (q->copyLen >= sizeof(*h) + 80) ? w[3] : 0,
-+                          (q->copyLen >= sizeof(*h) + 80) ? w[4] : 0, (q->copyLen >= sizeof(*h) + 80) ? w[5] : 0,
-+                          (q->copyLen >= sizeof(*h) + 80) ? w[6] : 0, (q->copyLen >= sizeof(*h) + 80) ? w[7] : 0,
-+                          (q->copyLen >= sizeof(*h) + 80) ? w[8] : 0, (q->copyLen >= sizeof(*h) + 80) ? w[9] : 0,
-+                          (q->copyLen >= sizeof(*h) + 80) ? w[10] : 0, (q->copyLen >= sizeof(*h) + 80) ? w[11] : 0,
-+                          (q->copyLen >= sizeof(*h) + 80) ? w[12] : 0, (q->copyLen >= sizeof(*h) + 80) ? w[13] : 0,
-+                          (q->copyLen >= sizeof(*h) + 80) ? w[14] : 0, (q->copyLen >= sizeof(*h) + 80) ? w[15] : 0,
-+                          (q->copyLen >= sizeof(*h) + 80) ? w[16] : 0, (q->copyLen >= sizeof(*h) + 80) ? w[17] : 0,
-+                          (q->copyLen >= sizeof(*h) + 80) ? w[18] : 0, (q->copyLen >= sizeof(*h) + 80) ? w[19] : 0);
++                          (q->storeLen >= sizeof(*h) + 80) ? w[0] : 0, (q->storeLen >= sizeof(*h) + 80) ? w[1] : 0,
++                          (q->storeLen >= sizeof(*h) + 80) ? w[2] : 0, (q->storeLen >= sizeof(*h) + 80) ? w[3] : 0,
++                          (q->storeLen >= sizeof(*h) + 80) ? w[4] : 0, (q->storeLen >= sizeof(*h) + 80) ? w[5] : 0,
++                          (q->storeLen >= sizeof(*h) + 80) ? w[6] : 0, (q->storeLen >= sizeof(*h) + 80) ? w[7] : 0,
++                          (q->storeLen >= sizeof(*h) + 80) ? w[8] : 0, (q->storeLen >= sizeof(*h) + 80) ? w[9] : 0,
++                          (q->storeLen >= sizeof(*h) + 80) ? w[10] : 0, (q->storeLen >= sizeof(*h) + 80) ? w[11] : 0,
++                          (q->storeLen >= sizeof(*h) + 80) ? w[12] : 0, (q->storeLen >= sizeof(*h) + 80) ? w[13] : 0,
++                          (q->storeLen >= sizeof(*h) + 80) ? w[14] : 0, (q->storeLen >= sizeof(*h) + 80) ? w[15] : 0,
++                          (q->storeLen >= sizeof(*h) + 80) ? w[16] : 0, (q->storeLen >= sizeof(*h) + 80) ? w[17] : 0,
++                          (q->storeLen >= sizeof(*h) + 80) ? w[18] : 0, (q->storeLen >= sizeof(*h) + 80) ? w[19] : 0);
 +            }
 +            if ((result != q->result) || (status != q->status))
 +            {
@@ -2534,7 +2582,7 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
  /*!
   * Send init RPCs necessary for GSP-RM early boot before OBJGPU is created.
   * GSP-RM will keep polling until these messages are sent.
-@@ -5325,6 +6318,58 @@
+@@ -5325,6 +6356,58 @@
  
      threadStateResetTimeout(pGpu);
  
@@ -2593,7 +2641,7 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
      status = gmcapiCommand(pGpu, GMCAPI_CMD_GSP_INIT,
                             pKernelGsp->pEncodedSystemInfo,
                             sizeof(NvU64) * pKernelGsp->encodedSystemInfoCount,
-@@ -5348,7 +6393,16 @@
+@@ -5348,7 +6431,16 @@
          _kgspHeartbeatInit(pGpu, pKernelGsp);
      }
  
@@ -2611,7 +2659,7 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
      {
          memdescFree(pKernelGsp->pExternalBindata);
          memdescDestroy(pKernelGsp->pExternalBindata);
-@@ -5885,6 +6939,7 @@
+@@ -5885,6 +6977,7 @@
          suspendReq.flags |= GMCAPI_GSP_SUSPEND_FLAGS_HIBERNATE;
  
      NV_PRINTF(LEVEL_NOTICE, "unloading GSP-RM (suspend flags 0x%llx)\n", suspendReq.flags);
@@ -2620,8 +2668,8 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
      // fire-and-forget RPC, control returns immediately
      rpcStatus = gmcapiCommand(pGpu, GMCAPI_CMD_GSP_SUSPEND,
 diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a' -x '*.d' -x modules.order -x Module.symvers -x '*.bak*' -x '*.orig' -x '*.rej' -x 'conftest*' -x '*.o_binary' -x '.*' -x nv_compiler.h -x current_tracer -x set_ftrace_filter -x trace -x tracing_on a/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/gsp/message_queue_cpu.c b/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/gsp/message_queue_cpu.c
---- a/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/gsp/message_queue_cpu.c
-+++ b/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/gsp/message_queue_cpu.c
+--- a/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/gsp/message_queue_cpu.c	2026-09-09 14:55:37.000000000 -0400
++++ b/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/gsp/message_queue_cpu.c	2026-12-04 16:00:17.710258574 -0500
 @@ -339,6 +339,49 @@
      return nvStatus;
  }
@@ -2673,8 +2721,8 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
  {
      NV_STATUS  nvStatus = NV_ERR_GENERIC;
 diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a' -x '*.d' -x modules.order -x Module.symvers -x '*.bak*' -x '*.orig' -x '*.rej' -x 'conftest*' -x '*.o_binary' -x '.*' -x nv_compiler.h -x current_tracer -x set_ftrace_filter -x trace -x tracing_on a/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/mem_mgr/arch/maxwell/virt_mem_allocator_gm107.c b/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/mem_mgr/arch/maxwell/virt_mem_allocator_gm107.c
---- a/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/mem_mgr/arch/maxwell/virt_mem_allocator_gm107.c
-+++ b/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/mem_mgr/arch/maxwell/virt_mem_allocator_gm107.c
+--- a/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/mem_mgr/arch/maxwell/virt_mem_allocator_gm107.c	2026-09-09 14:55:37.000000000 -0400
++++ b/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/mem_mgr/arch/maxwell/virt_mem_allocator_gm107.c	2026-12-05 09:05:01.741510968 -0500
 @@ -2367,6 +2367,27 @@
          mapIter.bReadPtes       = readPte;
          mapIter.kindNoCompr     = kindNoCompression;
@@ -2704,8 +2752,8 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
          mapIter.bUpdateCompr    = !!(flags & DMA_UPDATE_VASPACE_FLAGS_UPDATE_COMPR);
          mapIter.fabricAddr      = fabricAddr;
 diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a' -x '*.d' -x modules.order -x Module.symvers -x '*.bak*' -x '*.orig' -x '*.rej' -x 'conftest*' -x '*.o_binary' -x '.*' -x nv_compiler.h -x current_tracer -x set_ftrace_filter -x trace -x tracing_on a/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/mem_mgr/channel_utils.c b/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/mem_mgr/channel_utils.c
---- a/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/mem_mgr/channel_utils.c
-+++ b/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/mem_mgr/channel_utils.c
+--- a/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/mem_mgr/channel_utils.c	2026-09-09 14:55:37.000000000 -0400
++++ b/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/mem_mgr/channel_utils.c	2026-12-04 20:12:19.987708254 -0500
 @@ -439,6 +439,20 @@
          NV_ASSERT_OR_RETURN(pPutIndex != NULL, NV_ERR_INVALID_STATE);
          *pPutIndex = putIndex;
@@ -2728,8 +2776,8 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
      return status;
  }
 diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a' -x '*.d' -x modules.order -x Module.symvers -x '*.bak*' -x '*.orig' -x '*.rej' -x 'conftest*' -x '*.o_binary' -x '.*' -x nv_compiler.h -x current_tracer -x set_ftrace_filter -x trace -x tracing_on a/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/mem_mgr/mem_mgr_pwr_mgmt.c b/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/mem_mgr/mem_mgr_pwr_mgmt.c
---- a/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/mem_mgr/mem_mgr_pwr_mgmt.c
-+++ b/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/mem_mgr/mem_mgr_pwr_mgmt.c
+--- a/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/mem_mgr/mem_mgr_pwr_mgmt.c	2026-09-09 14:55:37.000000000 -0400
++++ b/open-gpu-kernel-modules-615.71.09/src/nvidia/src/kernel/gpu/mem_mgr/mem_mgr_pwr_mgmt.c	2026-12-04 21:31:48.109235670 -0500
 @@ -34,9 +34,121 @@
  #include "nvos.h"
  #include "class/cl003e.h"
@@ -2941,8 +2989,8 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
      }
  
 diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a' -x '*.d' -x modules.order -x Module.symvers -x '*.bak*' -x '*.orig' -x '*.rej' -x 'conftest*' -x '*.o_binary' -x '.*' -x nv_compiler.h -x current_tracer -x set_ftrace_filter -x trace -x tracing_on a/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/include/nvkms-rmapi.h b/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/include/nvkms-rmapi.h
---- a/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/include/nvkms-rmapi.h
-+++ b/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/include/nvkms-rmapi.h
+--- a/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/include/nvkms-rmapi.h	2026-09-09 14:55:37.000000000 -0400
++++ b/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/include/nvkms-rmapi.h	2026-12-04 21:22:14.435522224 -0500
 @@ -47,6 +47,11 @@
      void **ppAddress,
      NvU64 *pLimit);
@@ -2956,8 +3004,8 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
      NvU32 hClient,
      NvU32 hObject,
 diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a' -x '*.d' -x modules.order -x Module.symvers -x '*.bak*' -x '*.orig' -x '*.rej' -x 'conftest*' -x '*.o_binary' -x '.*' -x nv_compiler.h -x current_tracer -x set_ftrace_filter -x trace -x tracing_on a/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/os-interface/include/nvidia-modeset-os-interface.h b/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/os-interface/include/nvidia-modeset-os-interface.h
---- a/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/os-interface/include/nvidia-modeset-os-interface.h
-+++ b/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/os-interface/include/nvidia-modeset-os-interface.h
+--- a/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/os-interface/include/nvidia-modeset-os-interface.h	2026-09-09 14:55:37.000000000 -0400
++++ b/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/os-interface/include/nvidia-modeset-os-interface.h	2026-12-04 23:50:47.754186687 -0500
 @@ -161,6 +161,9 @@
                           const void *kptr,
                           size_t n);
@@ -2969,8 +3017,8 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
  NvBool nvkms_syncpt_op  (enum NvKmsSyncPtOp op,
                           NvKmsSyncPtOpParams *params);
 diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a' -x '*.d' -x modules.order -x Module.symvers -x '*.bak*' -x '*.orig' -x '*.rej' -x 'conftest*' -x '*.o_binary' -x '.*' -x nv_compiler.h -x current_tracer -x set_ftrace_filter -x trace -x tracing_on a/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/src/nvkms.c b/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/src/nvkms.c
---- a/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/src/nvkms.c
-+++ b/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/src/nvkms.c
+--- a/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/src/nvkms.c	2026-09-09 14:55:37.000000000 -0400
++++ b/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/src/nvkms.c	2026-12-04 23:23:51.070179623 -0500
 @@ -7012,11 +7012,21 @@
          NVDevEvoPtr pDevEvo, pDevEvo_tmp;
          FOR_ALL_EVO_DEVS_SAFE(pDevEvo, pDevEvo_tmp) {
@@ -3008,8 +3056,8 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
      }
  }
 diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a' -x '*.d' -x modules.order -x Module.symvers -x '*.bak*' -x '*.orig' -x '*.rej' -x 'conftest*' -x '*.o_binary' -x '.*' -x nv_compiler.h -x current_tracer -x set_ftrace_filter -x trace -x tracing_on a/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/src/nvkms-dma.c b/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/src/nvkms-dma.c
---- a/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/src/nvkms-dma.c
-+++ b/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/src/nvkms-dma.c
+--- a/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/src/nvkms-dma.c	2026-09-09 14:55:37.000000000 -0400
++++ b/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/src/nvkms-dma.c	2026-12-04 23:23:51.069811392 -0500
 @@ -34,6 +34,12 @@
  
  static void EvoCoreKickoff(NVDmaBufferEvoPtr push_buffer, NvU32 putOffset);
@@ -3049,8 +3097,8 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
              return TRUE;
          }
 diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a' -x '*.d' -x modules.order -x Module.symvers -x '*.bak*' -x '*.orig' -x '*.rej' -x 'conftest*' -x '*.o_binary' -x '.*' -x nv_compiler.h -x current_tracer -x set_ftrace_filter -x trace -x tracing_on a/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/src/nvkms-evo.c b/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/src/nvkms-evo.c
---- a/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/src/nvkms-evo.c
-+++ b/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/src/nvkms-evo.c
+--- a/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/src/nvkms-evo.c	2026-09-09 14:55:37.000000000 -0400
++++ b/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/src/nvkms-evo.c	2026-12-04 23:50:47.754345696 -0500
 @@ -5185,6 +5185,13 @@
          pDevEvo->coreInitMethodsPending = TRUE;
      }
@@ -3121,8 +3169,8 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
  
      return TRUE;
 diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a' -x '*.d' -x modules.order -x Module.symvers -x '*.bak*' -x '*.orig' -x '*.rej' -x 'conftest*' -x '*.o_binary' -x '.*' -x nv_compiler.h -x current_tracer -x set_ftrace_filter -x trace -x tracing_on a/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/src/nvkms-rmapi-dgpu.c b/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/src/nvkms-rmapi-dgpu.c
---- a/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/src/nvkms-rmapi-dgpu.c
-+++ b/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/src/nvkms-rmapi-dgpu.c
+--- a/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/src/nvkms-rmapi-dgpu.c	2026-09-09 14:55:37.000000000 -0400
++++ b/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/src/nvkms-rmapi-dgpu.c	2026-12-04 21:22:14.435451681 -0500
 @@ -78,6 +78,50 @@
      return ops.params.allocMemory64.status;
  }
@@ -3230,8 +3278,8 @@ diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a'
  }
  
 diff -ruN -x '*.o' -x '*.ko' -x '*.cmd' -x '*.mod' -x '*.mod.c' -x _out -x '*.a' -x '*.d' -x modules.order -x Module.symvers -x '*.bak*' -x '*.orig' -x '*.rej' -x 'conftest*' -x '*.o_binary' -x '.*' -x nv_compiler.h -x current_tracer -x set_ftrace_filter -x trace -x tracing_on a/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/src/nvkms-rm.c b/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/src/nvkms-rm.c
---- a/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/src/nvkms-rm.c
-+++ b/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/src/nvkms-rm.c
+--- a/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/src/nvkms-rm.c	2026-09-09 14:55:37.000000000 -0400
++++ b/open-gpu-kernel-modules-615.71.09/src/nvidia-modeset/src/nvkms-rm.c	2026-12-04 21:22:20.754426615 -0500
 @@ -2600,6 +2600,11 @@
      NV0073_CTRL_SYSTEM_GET_CONNECT_STATE_PARAMS params = { 0 };
      NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;

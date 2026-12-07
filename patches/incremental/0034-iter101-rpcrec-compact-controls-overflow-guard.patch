@@ -1,0 +1,219 @@
+--- src/ogkm-615.71.09/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c.bak-iter101	2026-12-07 16:47:13.976299796 -0500
++++ src/ogkm-615.71.09/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c	2026-12-07 16:47:44.189117197 -0500
+@@ -559,10 +559,11 @@
+     NvU8  bWaited;
+     NvU32 length;
+     NvU32 copyLen; /* iter60: bytes really sent (whole queue elements), >= length */
++    NvU32 storeLen; /* iter101: bytes kept in data[] (controls: length; rest sent as zeros) */
+     NvU8  data[];
+ } SURFACE_HIB_REC;
+ 
+-#define SURFACE_HIB_REC_MAX_BYTES (192ULL * 1024 * 1024)
++#define SURFACE_HIB_REC_MAX_BYTES (1024ULL * 1024 * 1024) /* iter101: was 192 MiB of 4 KiB elements, full after ~20 h of desktop use */
+ #define SURFACE_HIB_SET_MAX       2048
+ 
+ static SURFACE_HIB_REC *s_shRecHead;
+@@ -577,6 +578,18 @@
+ static NvBool s_shRecReplaying;
+ static NvU64  s_shRecPmSkipped;
+ extern int surface_hib_recpm; /* nv.c */
++/* iter101: read-only state for user space (nv.c module params) */
++extern int surface_hib_rec_broken;
++extern unsigned int surface_hib_rec_kb;
++extern unsigned int surface_hib_rec_live;
++static NvU32 s_shRecNextStats = 16384;
++void kgspSurfaceHibRecStats(OBJGPU *pGpu, const char *tag);
++static void _surfaceHibRecExport(void)
++{
++    surface_hib_rec_broken = s_shRecBroken ? 1 : 0;
++    surface_hib_rec_kb = (unsigned int)(s_shRecBytes >> 10);
++    surface_hib_rec_live = s_shRecLive;
++}
+ static NvBool s_shLastRecorded;
+ static NvU32  s_shSet[SURFACE_HIB_SET_MAX];
+ 
+@@ -584,7 +597,7 @@
+ {
+     if (r->pPrev) r->pPrev->pNext = r->pNext; else s_shRecHead = r->pNext;
+     if (r->pNext) r->pNext->pPrev = r->pPrev; else s_shRecTail = r->pPrev;
+-    s_shRecBytes -= r->copyLen;
++    s_shRecBytes -= r->storeLen;
+     s_shRecLive--;
+     s_shRecPruned++;
+     portMemFree(r);
+@@ -604,6 +617,7 @@
+     NvU32 cnt = 0;
+ 
+     s_shRecFrees++;
++    _surfaceHibRecExport();
+     if ((hObject != 0) && (hObject != hClient))
+     {
+         s_shSet[cnt++] = hObject;
+@@ -651,7 +665,7 @@
+         return NV_FALSE;
+     rh = (rpc_message_header_v *)pAlloc->data;
+     a = (rpc_gsp_rm_alloc_v03_00 *)rh->rpc_message_data;
+-    if (pAlloc->copyLen < sizeof(*rh) + sizeof(*a) + sizeof(NvU32))
++    if (pAlloc->storeLen < sizeof(*rh) + sizeof(*a) + sizeof(NvU32))
+         return NV_FALSE;
+     if (*(NvU32 *)a->params != 0x3 /* NV_VASPACE_ALLOCATION_INDEX_GPU_DEVICE */)
+         return NV_FALSE;
+@@ -676,6 +690,7 @@
+     SURFACE_HIB_REC t;
+     NvBool bWasRecorded = s_shLastRecorded;
+     NvU32 copyLen;
++    NvU32 storeLen;
+ 
+     s_shLastRecorded = NV_FALSE;
+     if ((surface_hib_rpcrec == 0) || s_shRecReplaying || s_shRecBroken)
+@@ -800,18 +815,31 @@
+         return;
+     }
+ 
+-    if (s_shRecBytes + copyLen > SURFACE_HIB_REC_MAX_BYTES)
++    //
++    // iter101: a control carries all its params inside h->length (rpcRmApiControl_GSP:
++    // rpc_params_size = sizeof(rpc_gsp_rm_control) + paramsSize); only GSP_RM_ALLOC
++    // needs the whole queue element (iter60). Keep just the real bytes of a control,
++    // the replay sends the rest of the element as zeros.
++    //
++    storeLen = copyLen;
++    if ((h->function == NV_VGPU_MSG_FUNCTION_GSP_RM_CONTROL) && (h->length < copyLen))
++        storeLen = h->length;
++
++    if (s_shRecBytes + storeLen > SURFACE_HIB_REC_MAX_BYTES)
+     {
+         s_shRecBroken = NV_TRUE;
+         NV_PRINTF(LEVEL_ERROR, "surface-hib: rpcrec: over %llu bytes, recording stopped (no replay)\n",
+                   (NvU64)SURFACE_HIB_REC_MAX_BYTES);
++        kgspSurfaceHibRecStats(pGpu, "full");
++        _surfaceHibRecExport();
+         return;
+     }
+-    r = portMemAllocNonPaged(sizeof(*r) + copyLen);
++    r = portMemAllocNonPaged(sizeof(*r) + storeLen);
+     if (r == NULL)
+     {
+         s_shRecBroken = NV_TRUE;
+         NV_PRINTF(LEVEL_ERROR, "surface-hib: rpcrec: out of memory, recording stopped (no replay)\n");
++        _surfaceHibRecExport();
+         return;
+     }
+     *r = t;
+@@ -819,14 +847,22 @@
+     r->seq = h->sequence;
+     r->length = h->length;
+     r->copyLen = copyLen;
+-    portMemCopy(r->data, copyLen, h, copyLen);
++    r->storeLen = storeLen;
++    portMemCopy(r->data, storeLen, h, storeLen);
+     r->pNext = NULL;
+     r->pPrev = s_shRecTail;
+     if (s_shRecTail) s_shRecTail->pNext = r; else s_shRecHead = r;
+     s_shRecTail = r;
+-    s_shRecBytes += r->copyLen;
++    s_shRecBytes += r->storeLen;
+     s_shRecLive++;
+     s_shLastRecorded = NV_TRUE;
++    _surfaceHibRecExport();
++    // iter101: show what keeps growing (the record only shrinks when objects are freed)
++    if (s_shRecLive >= s_shRecNextStats)
++    {
++        s_shRecNextStats = s_shRecLive + 16384;
++        kgspSurfaceHibRecStats(pGpu, "grow");
++    }
+ }
+ 
+ static void _surfaceHibRecordResult(OBJRPC *pRpc, NvU32 expectedSequence, NV_STATUS pollStatus)
+@@ -858,7 +894,7 @@
+ 
+ void kgspSurfaceHibRecStats(OBJGPU *pGpu, const char *tag)
+ {
+-    struct { NvU32 func; NvU32 cmd; NvU32 n; NvU64 bytes; } top[48];
++    static struct { NvU32 func; NvU32 cmd; NvU32 n; NvU64 bytes; } top[512]; /* iter101: was 48 on the stack, hid most types */
+     SURFACE_HIB_REC *r;
+     NvU32 nTop = 0, i, k;
+ 
+@@ -873,13 +909,13 @@
+             if ((top[i].func == r->func) && (top[i].cmd == r->cmd)) break;
+         if (i == nTop)
+         {
+-            if (nTop == 48) continue;
++            if (nTop == 512) continue;
+             top[i].func = r->func; top[i].cmd = r->cmd; top[i].n = 0; top[i].bytes = 0;
+             nTop++;
+         }
+-        top[i].n++; top[i].bytes += r->copyLen;
++        top[i].n++; top[i].bytes += r->storeLen;
+     }
+-    for (k = 0; k < 16; k++)
++    for (k = 0; k < 24; k++)
+     {
+         NvU32 best = 0xffffffff;
+         for (i = 0; i < nTop; i++)
+@@ -6133,7 +6169,7 @@
+     if (bChg || ((q != NULL) && (surface_hib_replaywatch >= 2) && ((q->cmd >> 16) == 0x73 || (q->cmd >> 16) == 0x5070 || q->cmd == 0x73 || q->cmd == 0x5070)))
+     {
+         NvU32 *w = (NvU32 *)q->data + (sizeof(rpc_message_header_v) / 4);
+-        NvBool bW = (q->copyLen >= sizeof(rpc_message_header_v) + 64);
++        NvBool bW = (q->storeLen >= sizeof(rpc_message_header_v) + 64);
+         NV_PRINTF(LEVEL_ERROR, "surface-hib: replaywatch #%u %s fn=%u cmd/class=0x%x hClient=%x hObject=%x hParent=%x len=%u status 0x%x (first 0x%x) req %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                   n, bChg ? "CHANGED BY" : "disp", q->func, q->cmd, q->hClient, q->hObject, q->hParent, q->length, status, q->status,
+                   bW ? w[0] : 0, bW ? w[1] : 0, bW ? w[2] : 0, bW ? w[3] : 0, bW ? w[4] : 0, bW ? w[5] : 0, bW ? w[6] : 0, bW ? w[7] : 0,
+@@ -6205,7 +6241,9 @@
+         do
+         {
+             NvU32 seq = 0;
+-            portMemCopy(h, r->copyLen, r->data, r->copyLen);
++            portMemCopy(h, r->storeLen, r->data, r->storeLen);
++            if (r->copyLen > r->storeLen)
++                portMemSet((NvU8 *)h + r->storeLen, 0, r->copyLen - r->storeLen);
+             st = _kgspRpcSendMessage(pGpu, pRpc, r->bHasSeq ? &seq : NULL);
+             r->seq = seq;
+             if (st != NV_OK)
+@@ -6247,16 +6285,16 @@
+                 NV_PRINTF(LEVEL_ERROR, "surface-hib: rpcrec: seq #%u fn=%u cmd/class=0x%x hClient=%x hObject=%x hParent=%x len=%u cont=%d: result 0x%x status 0x%x (first 0x%x 0x%x) req %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                           nSent, q->func, q->cmd, q->hClient, q->hObject, q->hParent, q->length, (int)q->bCont,
+                           result, status, q->result, q->status,
+-                          (q->copyLen >= sizeof(*h) + 80) ? w[0] : 0, (q->copyLen >= sizeof(*h) + 80) ? w[1] : 0,
+-                          (q->copyLen >= sizeof(*h) + 80) ? w[2] : 0, (q->copyLen >= sizeof(*h) + 80) ? w[3] : 0,
+-                          (q->copyLen >= sizeof(*h) + 80) ? w[4] : 0, (q->copyLen >= sizeof(*h) + 80) ? w[5] : 0,
+-                          (q->copyLen >= sizeof(*h) + 80) ? w[6] : 0, (q->copyLen >= sizeof(*h) + 80) ? w[7] : 0,
+-                          (q->copyLen >= sizeof(*h) + 80) ? w[8] : 0, (q->copyLen >= sizeof(*h) + 80) ? w[9] : 0,
+-                          (q->copyLen >= sizeof(*h) + 80) ? w[10] : 0, (q->copyLen >= sizeof(*h) + 80) ? w[11] : 0,
+-                          (q->copyLen >= sizeof(*h) + 80) ? w[12] : 0, (q->copyLen >= sizeof(*h) + 80) ? w[13] : 0,
+-                          (q->copyLen >= sizeof(*h) + 80) ? w[14] : 0, (q->copyLen >= sizeof(*h) + 80) ? w[15] : 0,
+-                          (q->copyLen >= sizeof(*h) + 80) ? w[16] : 0, (q->copyLen >= sizeof(*h) + 80) ? w[17] : 0,
+-                          (q->copyLen >= sizeof(*h) + 80) ? w[18] : 0, (q->copyLen >= sizeof(*h) + 80) ? w[19] : 0);
++                          (q->storeLen >= sizeof(*h) + 80) ? w[0] : 0, (q->storeLen >= sizeof(*h) + 80) ? w[1] : 0,
++                          (q->storeLen >= sizeof(*h) + 80) ? w[2] : 0, (q->storeLen >= sizeof(*h) + 80) ? w[3] : 0,
++                          (q->storeLen >= sizeof(*h) + 80) ? w[4] : 0, (q->storeLen >= sizeof(*h) + 80) ? w[5] : 0,
++                          (q->storeLen >= sizeof(*h) + 80) ? w[6] : 0, (q->storeLen >= sizeof(*h) + 80) ? w[7] : 0,
++                          (q->storeLen >= sizeof(*h) + 80) ? w[8] : 0, (q->storeLen >= sizeof(*h) + 80) ? w[9] : 0,
++                          (q->storeLen >= sizeof(*h) + 80) ? w[10] : 0, (q->storeLen >= sizeof(*h) + 80) ? w[11] : 0,
++                          (q->storeLen >= sizeof(*h) + 80) ? w[12] : 0, (q->storeLen >= sizeof(*h) + 80) ? w[13] : 0,
++                          (q->storeLen >= sizeof(*h) + 80) ? w[14] : 0, (q->storeLen >= sizeof(*h) + 80) ? w[15] : 0,
++                          (q->storeLen >= sizeof(*h) + 80) ? w[16] : 0, (q->storeLen >= sizeof(*h) + 80) ? w[17] : 0,
++                          (q->storeLen >= sizeof(*h) + 80) ? w[18] : 0, (q->storeLen >= sizeof(*h) + 80) ? w[19] : 0);
+             }
+             if ((result != q->result) || (status != q->status))
+             {
+--- src/ogkm-615.71.09/kernel-open/nvidia/nv.c.bak-iter101	2026-12-07 16:47:13.979299852 -0500
++++ src/ogkm-615.71.09/kernel-open/nvidia/nv.c	2026-12-07 16:47:54.856269359 -0500
+@@ -5635,6 +5635,16 @@
+ int surface_hib_recpm = 1;
+ module_param(surface_hib_recpm, int, 0644);
+ MODULE_PARM_DESC(surface_hib_recpm, "surface-hib: 1=do not record control RPCs sent inside the RM suspend/resume code path (iter66), 0=record them (old)");
++/* iter101: RPC recorder state, read-only; surface-hibernate refuses to hibernate when broken=1 */
++int surface_hib_rec_broken = 0;
++module_param(surface_hib_rec_broken, int, 0444);
++MODULE_PARM_DESC(surface_hib_rec_broken, "surface-hib: 1 = RPC record overflowed, a hibernate resume would lose the GPU state");
++unsigned int surface_hib_rec_kb = 0;
++module_param(surface_hib_rec_kb, uint, 0444);
++MODULE_PARM_DESC(surface_hib_rec_kb, "surface-hib: RPC record size in KiB (limit 1048576)");
++unsigned int surface_hib_rec_live = 0;
++module_param(surface_hib_rec_live, uint, 0444);
++MODULE_PARM_DESC(surface_hib_rec_live, "surface-hib: RPC records kept");
+ int surface_hib_fifotoggle = 0;
+ module_param(surface_hib_fifotoggle, int, 0644);
+ MODULE_PARM_DESC(surface_hib_fifotoggle, "surface-hib: cold state load: 0=skip the FIFO scheduling toggle (iter64), 1=send it");

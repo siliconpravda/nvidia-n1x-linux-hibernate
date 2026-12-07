@@ -552,6 +552,30 @@ This was the longest single problem: about 25 iterations.
 
 ---
 
+### 2.15 Re-opened: frozen desktop after a long uptime (iteration 101)
+
+On 2026-12-07 a hibernate (lid close) on a boot that had been up about two days
+resumed the kernel, but the desktop froze: nvidia-modeset failed to allocate
+its display object (`0x33`) and oopsed in `DisableRemainingVblankSyncObjects`.
+
+- *Cause.* The resume rebuilds the GPU state by replaying every RM RPC recorded
+  since boot (patch 0014). The record had a fixed 192 MiB cap, and every record
+  took a whole 4 KiB queue element (patch 0016). Normal desktop use adds about
+  0.7 records a second on long-lived objects, so the record filled up after about
+  20 hours (`rpcrec: over 201326592 bytes, recording stopped`), and the resume
+  logged `record incomplete, no replay`. All earlier tests ran on boots only a few
+  hours old, so none of them came near the cap.
+- *Fix: patch 0034.* A control RPC carries all its parameters inside the header
+  length (only `GSP_RM_ALLOC` needs the whole element), so control records now
+  keep just those bytes, and the replay sends the rest of the element as zeros.
+  The cap is now 1 GiB. Recorder state is readable in
+  `/sys/module/nvidia/parameters/surface_hib_rec_{broken,kb,live}`, and a
+  `rpcrec[grow]` statistics line every 16384 records shows what accumulates.
+  `surface-hibernate` now refuses to hibernate, with a critical desktop
+  notification, when the record is broken, instead of freezing the session.
+- *Status.* Installed; the zero-padded replay has not run in a real cycle yet.
+  The record still grows with uptime; pruning what really accumulates is open.
+
 ## 3. Tables
 
 ### 3.1 Iterations
@@ -604,6 +628,7 @@ Times are from the notebook. Abbreviations: FAIL = no pass; "hang" = display res
 | 98b | 12-05 morning | owner reports artifacts; patch 0033; menu extension | loop re-enabled by the owner |
 | 99 | 12-05 | `prodA99a/b`; lid and power-off settings installed; `lidA99c`; beeps | 2 PASS; lid blocked by the loop's own inhibitor |
 | 100 | 12-05 12:00 to 15:10 | `lidA100a`, `lidA100b`; crash dialogs; clock; `offdiag` | 2 PASS in power-off mode; beep timing open |
+| 101 | 12-07 | owner report: frozen desktop after resume on a 2-day-old boot; patch 0034 | RPC record overflow found and fixed; new module not yet tested in a cycle |
 
 ### 3.2 Patches
 
@@ -642,6 +667,7 @@ Times are from the notebook. Abbreviations: FAIL = no pass; "hang" = display res
 | 0031 | xhci-plat | hibernate freeze without low-power entry | in use (through the 0032 build) |
 | 0032 | xhci-plat | serialised restore with step markers | diagnostic; installed build |
 | 0033 | nvidia | no GPU memory compression | in use (`surface_hib_nocompr=1`) |
+| 0034 | nvidia + script | compact RPC records, 1 GiB cap, overflow guard | installed 2026-12-07; first cycle pending |
 
 ---
 

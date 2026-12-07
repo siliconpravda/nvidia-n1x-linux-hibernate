@@ -27,13 +27,29 @@ hooks() {
 log "===== start disk=$DISKMODE kernel=$(uname -r)"
 
 # --- checks: refuse instead of losing the session ---
-fail() { log "REFUSING: $*"; exit 1; }
+notify() {  # tell the logged-in user(s) why nothing happened (lid close gives no other feedback)
+  local b u
+  for b in /run/user/*/bus; do
+    [[ -S $b ]] || continue; u=$(stat -c %U "$b")
+    timeout 5 runuser -u "$u" -- env DBUS_SESSION_BUS_ADDRESS=unix:path=$b notify-send -u critical -i dialog-error "Hibernate refused" "$*" >/dev/null 2>&1
+  done
+}
+fail() { log "REFUSING: $*"; notify "$*"; exit 1; }
 [[ -e /proc/driver/nvidia/version ]] || fail "nvidia driver not loaded"   # no /proc/driver/nvidia/suspend here: the driver uses kernel PM notifiers, nvidia-sleep.sh is a no-op
 [[ -e $NVP/surface_hib_bootmode && -e $NVP/surface_hib_replayskip ]] || fail "nvidia.ko has no surface_hib support"
 [[ $(tr ',' '\n' <$NVP/surface_hib_replayskip | grep -c .) -ge 15 ]] || fail "surface_hib_replayskip list missing (/etc/modprobe.d/surface-hib.conf)"
 [[ $(grep -c arm_smmu_pm_restore_noirq /proc/kallsyms) -ge 1 ]] || fail "not the surface-hibernate kernel"
 grep -q 'resume=' /proc/cmdline || fail "no resume= on the kernel command line"
 [[ -e /run/hibtest-dryrun-done ]] && fail "a pm_test dry run ran in this boot; reboot first"
+# iter101: the resume replays the RM RPCs recorded since boot; if the record overflowed (prod 2026-12-07:
+# 192 MiB full after ~20 h, nvkms Oops + frozen desktop after resume) the GPU state cannot come back
+[[ $(cat $NVP/surface_hib_rpcrec 2>/dev/null) == 1 ]] || fail "nvidia RPC recorder is off (surface_hib_rpcrec)"
+if [[ -e $NVP/surface_hib_rec_broken ]]; then
+  [[ $(cat $NVP/surface_hib_rec_broken) == 0 ]] || fail "GPU RPC record overflowed in this boot ($(cat $NVP/surface_hib_rec_kb) KiB): save your work and reboot, then hibernate works again"
+  log "rpc record: $(cat $NVP/surface_hib_rec_kb) KiB, $(cat $NVP/surface_hib_rec_live) records"
+elif journalctl -k -b 0 --no-pager 2>/dev/null | grep -q 'rpcrec: .*recording stopped'; then
+  fail "GPU RPC record overflowed in this boot: save your work and reboot, then hibernate works again"
+fi
 [[ -f $LIB/hibsig.ko ]] || fail "$LIB/hibsig.ko missing"
 case $DISKMODE in shutdown|reboot) ;; *) fail "unknown disk mode $DISKMODE" ;; esac
 # audible status (user 2026-12-05): one long beep = starting; three short = preparation done, power-off follows
@@ -89,11 +105,20 @@ hooks post        # nvidia post hook = nvidia-sleep.sh resume; EC wake
 echo "$MODE_OLD" >$NVP/surface_hib_mode; echo "$BOOTMODE_OLD" >$NVP/surface_hib_bootmode
 if [[ $SDW == 1 && ! -e /sys/bus/platform/drivers/mtk-soundwire/NVDA9100:00 ]]; then
   echo NVDA9100:00 | timeout 30 tee /sys/bus/platform/drivers/mtk-soundwire/bind >/dev/null 2>&1
-  # wireplumber probes the card during the rebind and stays on "Dummy Output": restart it for each logged-in user
-  ( sleep 10
-    for d in /run/user/*; do u=$(stat -c %U "$d"); [[ $u == root ]] && continue
-      sudo -u "$u" XDG_RUNTIME_DIR="$d" systemctl --user try-restart wireplumber >/dev/null 2>&1
-    done ) &
+fi
+# restart wireplumber for each logged-in user after every resume:
+# - after a soundwire rebind it stays on "Dummy Output"
+# - its in-process libcamera stops delivering camera frames after a hibernate (stream shows active, driver idle)
+( sleep 10
+  for d in /run/user/*; do u=$(stat -c %U "$d"); [[ $u == root ]] && continue
+    sudo -u "$u" XDG_RUNTIME_DIR="$d" systemctl --user try-restart wireplumber >/dev/null 2>&1 \
+      && echo "$(date '+%F %T') wireplumber restarted for $u" >>"$LOG"
+  done ) &
+# touchscreen (MSHW0735): if its driver is not bound (e.g. it gave up on a frozen chip before the
+# power-off), probe it again now that the chip has been power-cycled
+if [[ ! -e /sys/bus/i2c/drivers/i2c_hid_acpi/i2c-MSHW0735:00 ]]; then
+  echo i2c-MSHW0735:00 > /sys/bus/i2c/drivers/i2c_hid_acpi/bind 2>/dev/null
+  log "touchscreen rebind: $([[ -e /sys/bus/i2c/drivers/i2c_hid_acpi/i2c-MSHW0735:00 ]] && echo ok || echo failed)"
 fi
 log "done rc=$rc; gpu: $(timeout -s KILL 60 nvidia-smi -L 2>&1 | head -1); wifi: $(ip -br link | awk '/^wl/{print $1,$2}')"
 wait

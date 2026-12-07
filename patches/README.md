@@ -56,6 +56,7 @@ patches replace parts of earlier ones. Read them with `docs/HISTORY.md`.
 | 0031 | kernel, xhci-plat | fix | freeze without entering D3 |
 | 0032 | kernel, xhci-plat | diagnostic | serialised restore with step markers |
 | 0033 | nvidia | workaround | `surface_hib_nocompr=1`: map everything with an uncompressed PTE kind |
+| 0034 | nvidia + script | fix | RPC recorder no longer overflows after long uptime: control records keep only their real bytes (replayed zero-padded), cap 1 GiB, read-only `surface_hib_rec_broken/_kb/_live`; `surface-hibernate` refuses (with a desktop notification) when the record is broken |
 
 ## Licences of the patched code
 
