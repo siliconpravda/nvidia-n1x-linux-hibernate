@@ -121,7 +121,7 @@ later replaced), six kernel rebuilds. The counting rules are in docs/HISTORY.md.
 |---|---|
 | Machine | Microsoft Surface Laptop Ultra (SKU `Surface_Laptop_Ultra_2115`), ARM64, 20 CPU cores, 64 GB RAM class (60 GiB visible), NVIDIA N1X SoC |
 | GPU | NVIDIA RTX Spark N1X (6144-core Blackwell RTX GPU), chip name GB20B, PCI ID `10de:2e03`, integrated ("zero framebuffer": no dedicated video memory) |
-| Software | Ubuntu, kernel 7.0.14 (`linux-nvidia` 7.0.0-1025.26), NVIDIA open kernel modules 615.71.09, GNOME on Wayland |
+| Software | Ubuntu, kernel 7.0.14 (`linux-nvidia` 7.0.0-1025.26), NVIDIA open kernel modules 620.85.02 (earlier 615.71.09), GNOME on Wayland |
 | What works | `systemctl hibernate`, GNOME power-menu item, lid close; real power-off; resume with the same desktop session, GPU clients (3D, compositor), Wi-Fi, USB, audio; several cycles in one boot |
 | Measured | image write about 6 s for 6.7 GB (1.9 GB after compression); a 2.5 hour power-off resumed correctly |
 | Known limits | see [Known limits](#known-limits) |
@@ -181,8 +181,13 @@ and [docs/REVERSE-ENGINEERING.md](docs/REVERSE-ENGINEERING.md).
 
 ## Known limits
 
-- One machine, one kernel, one driver version (615.71.09). The analysis used 620.85.02 as a
-  reference, but the patches were not ported to it.
+- One machine, one kernel. The work was done on driver 615.71.09; on 2026-12-07 the patches
+  were ported to 620.85.02 (`patches/nvidia-open-620.85.02-…-cumulative.patch`), which is the
+  driver installed now. 620 has passed two real power-off cycles so far, fewer than 615.
+- Driver 620 registers its own backlight device (`nvidia_0`, PWM) and puts the internal panel back
+  in PWM mode (DPCD 0x721 bit 7 cleared). A brightness tool that drives the panel through its
+  luminance registers then has no effect and the screen stays at full brightness. Our brightness
+  daemon (`scripts/other-fixes/brightd.py`) now checks that bit every 5 s and sets it again (the small backlight-class module it loads, `suf_backlight`, is not included).
 - The replay skip list (`system/modprobe.d-surface-hib.conf`) names display controls seen on this
   laptop's internal panel. Other display set-ups will need their own list or a general rule.
 - GPU memory compression is switched off (`surface_hib_nocompr=1`) to avoid damaged textures after

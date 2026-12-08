@@ -873,11 +873,13 @@ Standing rules the agent derived from this feedback and saved for later sessions
 15. **Diagnostics are still in the installed modules:** boot traces at every boot, the
     vblank sync code, the diagnostic build of the USB controller module.
 16. **Everything is hand-installed.** A DKMS rebuild, or a kernel or driver update, will
-    overwrite the modules. The patches are against 615.71.09; a port to 620 was built
-    only up to patch 0006.
-17. **Driver base.** The owner asked to base the work on 620.85.02; the final working
-    stack is still 615.71.09, because the Windows comparison showed that the firmware
-    version was not the problem.
+    overwrite the modules. The work was done on 615.71.09; on 2026-12-07 the full
+    set (through 0034) was ported to 620.85.02, see the cumulative 620 patch.
+17. **Driver base.** The owner asked to base the work on 620.85.02; the stack that passed the
+    final tests on 2026-12-05 was 615.71.09, because the Windows comparison showed that the
+    firmware version was not the problem. On 2026-12-07 the owner moved the laptop to
+    620.85.02 with all patches ported; two real power-off cycles passed on it the same day.
+    Side effect: 620 resets the panel's luminance-control bit, see Known limits in the README.
 18. **No wake alarm.** The RTC is unusable on this machine, so there is no timed wake-up
     and the clock must be corrected from the network after each resume.
 19. **A logind hibernate locks the screen** (normal desktop behaviour).

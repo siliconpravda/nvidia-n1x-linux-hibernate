@@ -37,7 +37,7 @@ about 40 s later.
 | Component | Source here | Installed as |
 |---|---|---|
 | Kernel with the platform fixes | `patches/linux-…-cumulative.patch` | a separate kernel flavour (`7.0.14-1025-nvidia-hib`) next to the stock one |
-| `nvidia.ko`, `nvidia-modeset.ko` | `patches/nvidia-open-615.71.09-…-cumulative.patch` | `/lib/modules/<ver>/updates/dkms/` (copied by hand over the DKMS build) |
+| `nvidia.ko`, `nvidia-modeset.ko` | `patches/nvidia-open-620.85.02-…-cumulative.patch` (current; 615.71.09 patch kept) | `/lib/modules/<ver>/updates/dkms/` (copied by hand over the DKMS build) |
 | `snd-sof-mt8901.ko`, `xhci-plat-hcd.ko` | part of the kernel patch | module files of the patched kernel (xhci also in the initramfs) |
 | `sbsa_gwdt.ko` | `modules/sbsa-keep` | replaces the stock watchdog module |
 | `hibsig.ko` | `modules/hibsig` | `/usr/local/lib/surface-hibernate/hibsig.ko` |
@@ -58,9 +58,16 @@ about 40 s later.
 2. **Kernel.** Get the Ubuntu `linux-nvidia` source for 7.0.0-1025.26, apply the cumulative kernel
    patch, build it as its own flavour, install it next to the stock kernel, keep the stock GRUB
    entry.
-3. **NVIDIA modules.** Unpack `open-gpu-kernel-modules-615.71.09`, apply the cumulative patch,
-   build against the new kernel, install `nvidia.ko` and `nvidia-modeset.ko`. The user-space driver
-   must be the matching 615.71.09.
+3. **NVIDIA modules.** Unpack `open-gpu-kernel-modules-620.85.02`, apply the 620 cumulative patch
+   (`patch -p1`), build against the new kernel (`make modules SYSSRC=/lib/modules/<ver>/build`),
+   install all five modules (`nvidia`, `nvidia-modeset`, `nvidia-drm`, `nvidia-uvm`,
+   `nvidia-peermem`) into `/lib/modules/<ver>/updates/dkms/` and run `depmod`. The user-space
+   driver must be the matching 620.85.02. Ubuntu has no 620 packages yet, so it comes from NVIDIA's
+   `.run`: purge the old `nvidia-*` packages, then run
+   `nvidia-installer --silent --no-kernel-modules --no-install-libglvnd --systemd --no-x-check`.
+   The `.run` does not ship Ubuntu's `modeset=1` / nouveau blacklist / udev rules /
+   `nvidia-suspend-nofreeze` drop-ins; copy those over from the old packages before purging them.
+   The 615.71.09 patch is still here for anyone on that driver.
 4. **Helper modules.** `make -C /lib/modules/$(uname -r)/build M=$PWD modules` in `modules/hibsig`
    and `modules/sbsa-keep`.
 5. **Configuration.** Install the files of section 2. Run `update-grub`, reload logind.

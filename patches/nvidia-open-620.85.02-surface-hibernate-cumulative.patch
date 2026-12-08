@@ -1,0 +1,2322 @@
+diff -ruN a/kernel-open/nvidia/nv.c b/kernel-open/nvidia/nv.c
+--- a/kernel-open/nvidia/nv.c
++++ b/kernel-open/nvidia/nv.c
+@@ -124,6 +124,13 @@
+ int surface_hib_mode = 0;
+ module_param(surface_hib_mode, int, 0644);
+ MODULE_PARM_DESC(surface_hib_mode, "surface-hib: 0=vendor hibernate, 1=zero-FB hibernate as standby");
++int surface_hib_nocompr = 0;
++module_param(surface_hib_nocompr, int, 0444);
++MODULE_PARM_DESC(surface_hib_nocompr, "surface-hib: 1=map all GPU memory with the uncompressed kind (compression tags do not survive hibernate); load time only");
++unsigned long surface_hib_nocompr_count = 0;
++module_param(surface_hib_nocompr_count, ulong, 0444);
++unsigned long surface_hib_compr_count = 0;
++module_param(surface_hib_compr_count, ulong, 0444);
+ int surface_hib_fbsr = 1;
+ int surface_hib_fbsr_mb = 16;
+ module_param(surface_hib_fbsr_mb, int, 0644);
+@@ -5302,6 +5309,8 @@
+ #include <linux/io.h>
+ #include <linux/ktime.h>
+ #include <linux/libnvdimm.h>
++#include <linux/kthread.h>
++#include <linux/delay.h>
+ 
+ #define SHC_MAX_REGIONS 8
+ #define SHC_CHUNK_SIZE  (256ULL << 20)
+@@ -5609,7 +5618,7 @@
+     return 0;
+ }
+ 
+-static void surface_hib_carve_restore(void)
++static void surface_hib_carve_restore_keep(void)
+ {
+     if (!shc_have_data)
+         return;
+@@ -5617,6 +5626,11 @@
+     shc_run(SHC_OP_RESTORE, "restore");
+     if (surface_hib_carve_verify)
+         shc_run(SHC_OP_VERIFY, "verify-after-restore");
++}
++
++static void surface_hib_carve_restore(void)
++{
++    surface_hib_carve_restore_keep();
+     surface_hib_carve_free();
+ }
+ 
+@@ -5660,9 +5674,31 @@
+  * WPR carveout; live test only: a real power-off loses the WPR), 2 = SR_RESUME, and if that fails
+  * retry once as SR_WITH_WPR_IN_SYSMEM (keeps a failed live test from killing the GPU).
+  */
++int surface_hib_rpcrec = 1;
++module_param(surface_hib_rpcrec, int, 0644);
++MODULE_PARM_DESC(surface_hib_rpcrec, "surface-hib: RM RPC recorder: 0=off, 1=record and replay into the fresh GSP-RM at hibernate resume (bootmode=4), 2=record only");
++int surface_hib_recpm = 1;
++module_param(surface_hib_recpm, int, 0644);
++MODULE_PARM_DESC(surface_hib_recpm, "surface-hib: 1=do not record control RPCs sent inside the RM suspend/resume code path (iter66), 0=record them (old)");
++/* iter101: RPC recorder state, read-only; surface-hibernate refuses to hibernate when broken=1 */
++int surface_hib_rec_broken = 0;
++module_param(surface_hib_rec_broken, int, 0444);
++MODULE_PARM_DESC(surface_hib_rec_broken, "surface-hib: 1 = RPC record overflowed, a hibernate resume would lose the GPU state");
++unsigned int surface_hib_rec_kb = 0;
++module_param(surface_hib_rec_kb, uint, 0444);
++MODULE_PARM_DESC(surface_hib_rec_kb, "surface-hib: RPC record size in KiB (limit 1048576)");
++unsigned int surface_hib_rec_live = 0;
++module_param(surface_hib_rec_live, uint, 0444);
++MODULE_PARM_DESC(surface_hib_rec_live, "surface-hib: RPC records kept");
++int surface_hib_fifotoggle = 0;
++module_param(surface_hib_fifotoggle, int, 0644);
++MODULE_PARM_DESC(surface_hib_fifotoggle, "surface-hib: cold state load: 0=skip the FIFO scheduling toggle (iter64), 1=send it");
++int surface_hib_chanstate = 1;
++module_param(surface_hib_chanstate, int, 0644);
++MODULE_PARM_DESC(surface_hib_chanstate, "surface-hib: channel RAMFC/USERD + GR ctx buffers around the RPC replay: 0=off, 1=save before and write back after, 2=compare and log only, 3=RAMFC/USERD only");
+ int surface_hib_bootmode = 0;
+ module_param(surface_hib_bootmode, int, 0644);
+-MODULE_PARM_DESC(surface_hib_bootmode, "surface-hib: GSP boot mode on hibernate resume: 0=SR_RESUME (vendor), 1=WPR-in-sysmem, 2=SR_RESUME then WPR-in-sysmem fallback");
++MODULE_PARM_DESC(surface_hib_bootmode, "surface-hib: GSP boot mode on hibernate resume: 0=SR_RESUME (vendor), 1=WPR-in-sysmem, 2=SR_RESUME then WPR-in-sysmem fallback, 4=boot GSP as NORMAL with normal args then GSP_INIT (cold-normal), 3=after a non-NORMAL boot send GSP_INIT (cold GSP-RM) instead of waiting for RESUME_DONE");
+ 
+ /*
+  * surface-hib (iter27): read-only probe of a physical range that is not System RAM (the GSP WPR
+@@ -5725,6 +5761,303 @@
+     printk(KERN_ERR "NVRM: surface-hib: %s FLR rc=%d id %08x -> %08x\n", who, r, id0, id1);
+ }
+ 
++/* iter76: dump the display front-end registers (BAR0) at fixed points of the hibernate resume,
++ * to compare a good resume with one where the fresh GSP-RM display side hangs in the first modeset.
++ * Lines whose 8 words are all zero or all 0xbadfxxxx are skipped. */
++int surface_hib_dispregs = 1;
++module_param(surface_hib_dispregs, int, 0644);
++MODULE_PARM_DESC(surface_hib_dispregs, "surface-hib: 1=log display registers before/after the RM resume and the RPC replay (iter76)");
++static nv_state_t *shd_nv;
++void surface_hib_dispregs_dump(const char *tag)
++{
++    static const struct { u32 base, len; } rg[] = {
++        { 0x610000, 0x800 }, { 0x611600, 0xa00 }, { 0x612000, 0x400 }, { 0x616000, 0x800 },
++    };
++    nv_state_t *nv = shd_nv;
++    volatile NvU32 *map;
++    unsigned int i, k, lines = 0;
++    u32 a, w[8];
++
++    if (!surface_hib_dispregs || (nv == NULL) || (nv->regs == NULL) || (nv->regs->map == NULL))
++        return;
++    map = (volatile NvU32 *)nv->regs->map;
++    for (i = 0; i < ARRAY_SIZE(rg); i++)
++    {
++        for (a = rg[i].base; a < rg[i].base + rg[i].len; a += 0x20)
++        {
++            int skip = 1;
++            for (k = 0; k < 8; k++)
++            {
++                w[k] = map[(a >> 2) + k];
++                if ((w[k] != 0) && ((w[k] & 0xffff0000) != 0xbadf0000))
++                    skip = 0;
++            }
++            if (skip)
++                continue;
++            printk(KERN_WARNING "NVRM: surface-hib: dispregs[%s] %06x: %08x %08x %08x %08x %08x %08x %08x %08x\n",
++                   tag, a, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
++            lines++;
++        }
++    }
++    printk(KERN_WARNING "NVRM: surface-hib: dispregs[%s] done, %u lines\n", tag, lines);
++}
++
++/* iter78: sample a few display registers at high rate while nvkms resumes (first core channel update),
++ * log every change with a timestamp. Good and bad resumes are identical up to that update, so the
++ * order of the supervisor/interrupt events is what has to be compared. */
++int surface_hib_disptrace = 1;
++module_param(surface_hib_disptrace, int, 0644);
++MODULE_PARM_DESC(surface_hib_disptrace, "surface-hib: N=trace display register changes for N*8 s after the RM resume (iter78), 0=off");
++static const u32 shdt_addr[] = {
++    0x610050, 0x610630, 0x610664, 0x6107a4, 0x6107a8, 0x6107ac, 0x611650, 0x611658,
++    0x611800, 0x611848, 0x61184c, 0x611850, 0x611854, 0x611858, 0x61185c, 0x611860, 0x611864, 0x611868,
++    0x611a00, 0x611c00, 0x611c30, 0x611d4c, 0x611db0, 0x611ec0, 0x611efc,
++    0x612054, 0x612070, 0x612074, 0x612078, 0x612200,
++    0x616318, 0x616510, 0x616534, 0x616540, 0x6165d8, 0x680000, 0x680004,
++};
++#define SHDT_MAX 6000
++static struct shdt_ev { u64 t; u32 a, o, n; } *shdt_ev;
++static volatile NvU32 *shdt_map;
++static u64 shdt_t0;
++
++/* iter85: wide trace. Same time base as disptrace, but scans all four display
++ * register blocks (about 1 scan per ms) and logs every change, at most
++ * SHWT_PER_REG changes per register between two core channel PUT changes. */
++/* iter86 */
++int surface_hib_replaywatch = 2;
++module_param(surface_hib_replaywatch, int, 0644);
++MODULE_PARM_DESC(surface_hib_replaywatch, "surface-hib: 1=log the replayed RPC that changes a head register, 2=also log every display RPC (iter86)");
++unsigned int surface_hib_replayskip[16];
++unsigned int surface_hib_replayskip_n;
++module_param_array(surface_hib_replayskip, uint, &surface_hib_replayskip_n, 0644);
++MODULE_PARM_DESC(surface_hib_replayskip, "surface-hib: RM control cmds left out of the RPC replay (iter86)");
++int surface_hib_widetrace = 1;
++module_param(surface_hib_widetrace, int, 0644);
++MODULE_PARM_DESC(surface_hib_widetrace, "surface-hib: 1=wide display register trace next to disptrace (iter85)");
++static const struct { u32 base, len; } shwt_rg[] = {
++    { 0x610000, 0x800 }, { 0x611600, 0xa00 }, { 0x612000, 0x400 }, { 0x616000, 0x800 },
++};
++#define SHWT_WORDS ((0x800 + 0xa00 + 0x400 + 0x800) / 4)
++#define SHWT_MAX 24000
++#define SHWT_PER_REG 16
++static struct shdt_ev *shwt_ev;
++static u32 *shwt_last;
++static u8 *shwt_cnt;
++static int shwt_thread(void *arg)
++{
++    volatile NvU32 *map = shdt_map;
++    u64 t0 = shdt_t0, end = t0 + (u64)surface_hib_disptrace * 8000000000ULL, loops = 0;
++    unsigned int i, k, w, n = 0, dropped = 0, capped = 0;
++    u32 a, v, put, lastput;
++
++    w = 0;
++    for (i = 0; i < ARRAY_SIZE(shwt_rg); i++)
++        for (a = shwt_rg[i].base; a < shwt_rg[i].base + shwt_rg[i].len; a += 4)
++            shwt_last[w++] = map[a >> 2];
++    lastput = map[0x680000 >> 2];
++    while (ktime_get_ns() < end)
++    {
++        put = map[0x680000 >> 2];
++        if (put != lastput)
++        {
++            lastput = put;
++            memset(shwt_cnt, 0, SHWT_WORDS);
++        }
++        w = 0;
++        for (i = 0; i < ARRAY_SIZE(shwt_rg); i++)
++        {
++            for (a = shwt_rg[i].base; a < shwt_rg[i].base + shwt_rg[i].len; a += 4, w++)
++            {
++                v = map[a >> 2];
++                if (v == shwt_last[w])
++                    continue;
++                if (shwt_cnt[w] >= SHWT_PER_REG)
++                    capped++;
++                else if (n >= SHWT_MAX)
++                    dropped++;
++                else
++                {
++                    shwt_cnt[w]++;
++                    shwt_ev[n].t = ktime_get_ns() - t0;
++                    shwt_ev[n].a = a; shwt_ev[n].o = shwt_last[w]; shwt_ev[n].n = v;
++                    n++;
++                }
++                shwt_last[w] = v;
++            }
++        }
++        loops++;
++        usleep_range(20, 40);
++    }
++    msleep(3000);   /* let disptrace print first */
++    for (k = 0; k < n; k++)
++    {
++        printk(KERN_WARNING "NVRM: surface-hib: widetrace +%llu us %06x: %08x -> %08x\n",
++               (unsigned long long)(shwt_ev[k].t / 1000), shwt_ev[k].a, shwt_ev[k].o, shwt_ev[k].n);
++        if ((k & 63) == 63)
++            msleep(20);
++    }
++    printk(KERN_WARNING "NVRM: surface-hib: widetrace done: %u events, %u dropped, %u capped, %llu loops\n",
++           n, dropped, capped, (unsigned long long)loops);
++    kvfree(shwt_ev); kvfree(shwt_last); kvfree(shwt_cnt);
++    shwt_ev = NULL; shwt_last = NULL; shwt_cnt = NULL;
++    return 0;
++}
++static void surface_hib_widetrace_start(void)
++{
++    if (!surface_hib_widetrace || (shwt_ev != NULL))
++        return;
++    shwt_ev = kvmalloc_array(SHWT_MAX, sizeof(*shwt_ev), GFP_KERNEL);
++    shwt_last = kvmalloc_array(SHWT_WORDS, sizeof(u32), GFP_KERNEL);
++    shwt_cnt = kvzalloc(SHWT_WORDS, GFP_KERNEL);
++    if ((shwt_ev == NULL) || (shwt_last == NULL) || (shwt_cnt == NULL) ||
++        IS_ERR(kthread_run(shwt_thread, NULL, "surface-hib-wt")))
++    {
++        kvfree(shwt_ev); kvfree(shwt_last); kvfree(shwt_cnt);
++        shwt_ev = NULL; shwt_last = NULL; shwt_cnt = NULL;
++    }
++}
++static int shdt_thread(void *arg)
++{
++    u32 last[ARRAY_SIZE(shdt_addr)];
++    unsigned int i, n = 0, dropped = 0;
++    u64 t0 = shdt_t0, end = t0 + (u64)surface_hib_disptrace * 8000000000ULL, loops = 0;
++    volatile NvU32 *map = shdt_map;
++
++    for (i = 0; i < ARRAY_SIZE(shdt_addr); i++)
++    {
++        last[i] = map[shdt_addr[i] >> 2];
++        printk(KERN_WARNING "NVRM: surface-hib: disptrace start %06x = %08x\n", shdt_addr[i], last[i]);
++    }
++    while (ktime_get_ns() < end)
++    {
++        for (i = 0; i < ARRAY_SIZE(shdt_addr); i++)
++        {
++            u32 v = map[shdt_addr[i] >> 2];
++            if (v == last[i])
++                continue;
++            if (n < SHDT_MAX)
++            {
++                shdt_ev[n].t = ktime_get_ns() - t0;
++                shdt_ev[n].a = shdt_addr[i]; shdt_ev[n].o = last[i]; shdt_ev[n].n = v;
++                n++;
++            }
++            else
++                dropped++;
++            last[i] = v;
++        }
++        loops++;
++        usleep_range(20, 40);
++    }
++    for (i = 0; i < n; i++)
++    {
++        printk(KERN_WARNING "NVRM: surface-hib: disptrace +%llu us %06x: %08x -> %08x\n",
++               (unsigned long long)(shdt_ev[i].t / 1000), shdt_ev[i].a, shdt_ev[i].o, shdt_ev[i].n);
++        if ((i & 63) == 63)
++            msleep(20);
++    }
++    printk(KERN_WARNING "NVRM: surface-hib: disptrace done: %u events, %u dropped, %llu loops\n", n, dropped, (unsigned long long)loops);
++    kvfree(shdt_ev);
++    shdt_ev = NULL;
++    return 0;
++}
++static void surface_hib_disptrace_start(nv_state_t *nv)
++{
++    if (!surface_hib_disptrace || (nv == NULL) || (nv->regs == NULL) || (nv->regs->map == NULL) || (shdt_ev != NULL))
++        return;
++    shdt_ev = kvmalloc_array(SHDT_MAX, sizeof(*shdt_ev), GFP_KERNEL);
++    if (shdt_ev == NULL)
++        return;
++    shdt_map = (volatile NvU32 *)nv->regs->map;
++    shdt_t0 = ktime_get_ns();
++    if (IS_ERR(kthread_run(shdt_thread, NULL, "surface-hib-dt")))
++    {
++        kvfree(shdt_ev);
++        shdt_ev = NULL;
++        return;
++    }
++    surface_hib_widetrace_start();
++}
++
++/* iter85: nvkms calls this when it sets up the core channel outside of a resume
++ * (= normal boot), to trace the same UEFI-head takeover that never hangs there. */
++int surface_hib_boottrace = 1;
++module_param(surface_hib_boottrace, int, 0644);
++MODULE_PARM_DESC(surface_hib_boottrace, "surface-hib: 1=run disptrace/widetrace when nvkms sets up the core channel at boot (iter85)");
++void nvidia_surface_hib_boot_trace(void)
++{
++    nv_linux_state_t *nvl = nv_linux_devices;
++    static int done;
++
++    if (!surface_hib_boottrace || done || (nvl == NULL))
++        return;
++    done = 1;
++    printk(KERN_WARNING "NVRM: surface-hib: boot trace start\n");
++    surface_hib_disptrace_start(NV_STATE_PTR(nvl));
++}
++EXPORT_SYMBOL(nvidia_surface_hib_boot_trace);
++
++/* surface-hib iter81: the first nvkms core update after a hibernate resume shuts
++ * down the head UEFI lit.  Traces 79a (good) / 80a (bad) show the update always
++ * lands 1.0 ms after the end of vblank, which puts the firmware's supervisor-1
++ * restart right on a frame boundary of the hardware head-stop sequence (50/50
++ * hang: supervisor 2 never raised).  nvkms calls this right before that first
++ * kickoff: wait for the end of vblank (0x612074 -> 0) and then N us. */
++int surface_hib_kickphase = 2000;
++module_param(surface_hib_kickphase, int, 0644);
++MODULE_PARM_DESC(surface_hib_kickphase, "surface-hib: send the first nvkms core update after resume N us after the end of vblank (iter81), 0=off");
++static volatile NvU32 *shks_map;
++static u64 shks_t_start, shks_t_edge, shks_t_done;
++static u32 shks_v0, shks_state;
++void nvidia_surface_hib_kick_sync(void)
++{
++    volatile NvU32 *map = shks_map;
++    u64 lim;
++    u32 v;
++
++    shks_state = 0;
++    if ((map == NULL) || (surface_hib_kickphase <= 0))
++        return;
++    preempt_disable();
++    shks_t_start = ktime_get_ns();
++    shks_v0 = map[0x612074 >> 2];
++    shks_state = 1;                         /* no nonzero phase seen */
++    lim = shks_t_start + 30000000ULL;
++    while (((v = map[0x612074 >> 2]) == 0) && (ktime_get_ns() < lim))
++        cpu_relax();
++    if (v != 0)
++    {
++        shks_state = 2;                     /* no return to 0 seen */
++        lim = ktime_get_ns() + 30000000ULL;
++        while (((v = map[0x612074 >> 2]) != 0) && (ktime_get_ns() < lim))
++            cpu_relax();
++        if (v == 0)
++        {
++            shks_t_edge = ktime_get_ns();
++            lim = shks_t_edge + (u64)surface_hib_kickphase * 1000ULL;
++            while (ktime_get_ns() < lim)
++                cpu_relax();
++            shks_state = 3;
++        }
++    }
++    shks_t_done = ktime_get_ns();
++}
++EXPORT_SYMBOL(nvidia_surface_hib_kick_sync);
++void nvidia_surface_hib_kick_report(void)
++{
++    u64 t = ktime_get_ns();
++    if (shks_state == 0)
++    {
++        printk(KERN_WARNING "NVRM: surface-hib: kicksync: off (map %d, kickphase %d)\n", shks_map != NULL, surface_hib_kickphase);
++        return;
++    }
++    preempt_enable();
++    printk(KERN_WARNING "NVRM: surface-hib: kicksync: state %u (3=ok) first 612074=%x waited %llu us, kick %llu us after vblank end (target %d), put written +%llu us\n",
++           shks_state, shks_v0, (unsigned long long)((shks_t_done - shks_t_start) / 1000),
++           (shks_state == 3) ? (unsigned long long)((shks_t_done - shks_t_edge) / 1000) : 0ULL,
++           surface_hib_kickphase, (unsigned long long)((t - shks_t_done) / 1000));
++}
++EXPORT_SYMBOL(nvidia_surface_hib_kick_report);
++
+ int nv_pmops_restore(
+     struct device *dev
+ )
+@@ -5734,8 +6067,25 @@
+     if (surface_hib_flr)
+         surface_hib_do_flr(to_pci_dev(dev), "restore");
+     /* no-op unless nv_pmops_freeze saved the carveout (also covers an aborted hibernate) */
+-    surface_hib_carve_restore();
++    surface_hib_carve_restore_keep();
++    {
++        nv_linux_state_t *nvl76 = dev_is_pci(dev) ? pci_get_drvdata(to_pci_dev(dev)) : dev_get_drvdata(dev);
++        shd_nv = (nvl76 != NULL) ? NV_STATE_PTR(nvl76) : NULL;
++    }
++    surface_hib_dispregs_dump("pre-rm-resume");
+     status = nvidia_resume(dev, NV_PM_ACTION_RESUME);
++    surface_hib_dispregs_dump("post-rm-resume");
++    surface_hib_disptrace_start(shd_nv);
++    if ((shd_nv != NULL) && (shd_nv->regs != NULL))
++        shks_map = (volatile NvU32 *)shd_nv->regs->map;
++    shd_nv = NULL;
++    /* iter74: did the RM resume (cold GSP-RM init + replay) change what was just written back? */
++    if (shc_have_data)
++    {
++        if (surface_hib_carve_verify)
++            shc_run(SHC_OP_VERIFY, "verify-after-rm-resume");
++        surface_hib_carve_free();
++    }
+     surface_hib_frozen = 0;
+     return (status == NV_OK) ? 0 : -EIO;
+ }
+diff -ruN a/kernel-open/nvidia-modeset/nvidia-modeset-linux.c b/kernel-open/nvidia-modeset/nvidia-modeset-linux.c
+--- a/kernel-open/nvidia-modeset/nvidia-modeset-linux.c
++++ b/kernel-open/nvidia-modeset/nvidia-modeset-linux.c
+@@ -782,6 +782,23 @@
+     return 0;
+ }
+ 
++/* surface-hib iter81: exported by nvidia.ko (nv.c) */
++extern void nvidia_surface_hib_kick_sync(void);
++extern void nvidia_surface_hib_kick_report(void);
++void nvkms_surface_hib_kick_sync(void)
++{
++    nvidia_surface_hib_kick_sync();
++}
++void nvkms_surface_hib_kick_report(void)
++{
++    nvidia_surface_hib_kick_report();
++}
++extern void nvidia_surface_hib_boot_trace(void); /* iter85 */
++void nvkms_surface_hib_boot_trace(void)
++{
++    nvidia_surface_hib_boot_trace();
++}
++
+ void nvkms_yield(void)
+ {
+     schedule();
+diff -ruN a/src/nvidia/src/kernel/gpu/fifo/kernel_fifo_init.c b/src/nvidia/src/kernel/gpu/fifo/kernel_fifo_init.c
+--- a/src/nvidia/src/kernel/gpu/fifo/kernel_fifo_init.c
++++ b/src/nvidia/src/kernel/gpu/fifo/kernel_fifo_init.c
+@@ -84,8 +84,23 @@
+         (IS_GSP_CLIENT(pGpu) && (flags & GPU_STATE_FLAGS_PM_TRANSITION)))
+     {
+         NV2080_CTRL_CMD_INTERNAL_FIFO_TOGGLE_ACTIVE_CHANNEL_SCHEDULING_PARAMS  fifoToggleActiveChannelSchedulingParam;
++        extern int surface_hib_cold_load; /* kernel_gsp_gh100.c */
+         fifoToggleActiveChannelSchedulingParam.bDisableActiveChannels = NV_FALSE;
+ 
++        //
++        // surface-hib (iter64): the fresh GSP-RM of a cold hibernate resume
++        // never got the "disable" of the suspend, so it answers the "enable"
++        // with 0x40 (hibsess61a/63a). Its channels are already schedulable.
++        //
++        extern int surface_hib_fifotoggle; /* nv.c */
++        if (surface_hib_cold_load && (surface_hib_fifotoggle != 0))
++            NV_PRINTF(LEVEL_ERROR, "surface-hib: cold stateLoad: KernelFifo: sending the scheduling toggle (fifotoggle=1)\n");
++        if (surface_hib_cold_load && (surface_hib_fifotoggle == 0))
++        {
++            NV_PRINTF(LEVEL_ERROR, "surface-hib: cold stateLoad: KernelFifo: scheduling toggle skipped\n");
++            return NV_OK;
++        }
++
+         NV_RM_RPC_CONTROL(pGpu, pGpu->hInternalClient, pGpu->hInternalSubdevice,
+                          NV2080_CTRL_CMD_INTERNAL_FIFO_TOGGLE_ACTIVE_CHANNEL_SCHEDULING,
+                          &fifoToggleActiveChannelSchedulingParam,
+diff -ruN a/src/nvidia/src/kernel/gpu/gpu.c b/src/nvidia/src/kernel/gpu/gpu.c
+--- a/src/nvidia/src/kernel/gpu/gpu.c
++++ b/src/nvidia/src/kernel/gpu/gpu.c
+@@ -2769,6 +2769,18 @@
+         //            is simply unsupported
+         if (rmStatus == NV_ERR_NOT_SUPPORTED)
+             rmStatus = NV_OK;
++        {
++            /* surface-hib (iter62): after a cold-normal resume boot the fresh GSP-RM
++             * refuses some PM-transition RPCs (hibsess61a: FIFO_TOGGLE_ACTIVE_CHANNEL_SCHEDULING
++             * 0x40). Log and load the remaining engines. */
++            extern int surface_hib_cold_load;
++            if (surface_hib_cold_load && (rmStatus != NV_OK))
++            {
++                NV_PRINTF(LEVEL_ERROR, "surface-hib: cold stateLoad: engine %s (idx %u) failed 0x%x, continuing\n",
++                          engstateGetName(pEngstate), curEngDescIdx, rmStatus);
++                rmStatus = NV_OK;
++            }
++        }
+         if (rmStatus != NV_OK)
+         {
+             _gpuStateLoadEngineFailureStore(
+@@ -3668,6 +3680,15 @@
+         //
+         if (rmStatus == NV_ERR_NOT_SUPPORTED)
+             rmStatus = NV_OK;
++        {
++            extern int surface_hib_cold_load; /* surface-hib (iter62), see gpuStateLoad */
++            if (surface_hib_cold_load && (rmStatus != NV_OK) && (rmStatus != NV_ERR_NOT_SUPPORTED))
++            {
++                NV_PRINTF(LEVEL_ERROR, "surface-hib: cold statePostLoad: engine %s (idx %u) failed 0x%x, continuing\n",
++                          engstateGetName(pEngstate), curEngDescIdx, rmStatus);
++                rmStatus = NV_OK;
++            }
++        }
+         if (rmStatus != NV_OK)
+         {
+             _gpuStatePostLoadEngineFailureStore(
+diff -ruN a/src/nvidia/src/kernel/gpu/gpu_suspend.c b/src/nvidia/src/kernel/gpu/gpu_suspend.c
+--- a/src/nvidia/src/kernel/gpu/gpu_suspend.c
++++ b/src/nvidia/src/kernel/gpu/gpu_suspend.c
+@@ -154,6 +154,8 @@
+ 
+ extern void surface_hib_probe_phys(unsigned long long base, unsigned long long size, const char *tag); /* nv.c */
+ extern int surface_hib_bootmode; /* nv.c */
++extern int surface_hib_cold_normal; /* kernel_gsp_gh100.c */
++extern int surface_hib_cold_load;   /* kernel_gsp_gh100.c */
+ 
+ static void
+ _surfaceHibProbeWpr
+@@ -403,6 +405,26 @@
+             }
+         }
+ 
++        //
++        // surface-hib (iter46): bootmode=4 = boot GSP-RM exactly like the first
++        // driver load (normal GSP arguments: no IN_PM_TRANSITION flag, dmem
++        // stack; boot mode NORMAL), then GSP_INIT. hibsess45a showed that the
++        // cold GSP-RM fails GSP_INIT with 0x40 only because the PM-transition
++        // flag sends it down its resume path (bindata loader not registered).
++        //
++        surface_hib_cold_normal = 0;
++        if ((surface_hib_bootmode == 4) && pGpu->pGpuArch->bGpuArchIsZeroFb &&
++            (bootMode != KGSP_BOOT_MODE_GC6_EXIT))
++        {
++            NV_PRINTF(LEVEL_ERROR, "surface-hib: cold-normal: bootMode 0x%x -> NORMAL with normal GSP arguments (bootmode=4)\n", bootMode);
++            kgspPopulateGspRmInitArgs(pGpu, pKernelGsp, NULL);
++            NV_PRINTF(LEVEL_ERROR, "surface-hib: cold-normal: external bindata %s size=0x%llx\n",
++                      (pKernelGsp->pExternalBindata != NULL) ? "kept, passed to GSP-RM" : "MISSING",
++                      (NvU64)pKernelGsp->externalBindataSize);
++            bootMode = KGSP_BOOT_MODE_NORMAL;
++            surface_hib_cold_normal = 1;
++        }
++
+         status = kgspPrepareForBootstrap_HAL(pGpu, pKernelGsp, bootMode);
+         if (status != NV_OK)
+         {
+@@ -432,6 +454,8 @@
+             }
+             status = fbStatus;
+         }
++        surface_hib_cold_load = (surface_hib_cold_normal && (status == NV_OK)) ? 1 : 0; /* iter62 */
++        surface_hib_cold_normal = 0;
+         if (status != NV_OK)
+         {
+             NV_PRINTF(LEVEL_ERROR, "GSP boot failed at resume (bootMode 0x%x): 0x%x\n", bootMode, status);
+@@ -473,6 +497,13 @@
+         GPU_STATE_FLAGS_PRESERVING | GPU_STATE_FLAGS_PM_TRANSITION | GPU_STATE_FLAGS_GC6_TRANSITION :
+         GPU_STATE_FLAGS_PRESERVING | GPU_STATE_FLAGS_PM_TRANSITION);
+ 
++    if (surface_hib_cold_load)
++    {
++        extern void kgspSurfaceHibChanDump(OBJGPU *pGpu, const char *tag); /* kernel_gsp.c */
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: cold stateLoad done status=0x%x\n", status);
++        kgspSurfaceHibChanDump(pGpu, "after-stateload");
++    }
++    surface_hib_cold_load = 0;
+     if (status != NV_OK)
+     {
+         GCX_D3BREAK_AND_BUGCHECK(pGpu, GCX_BREAK_BUGCHECK_CODE_STATE_LOAD_ERROR);
+diff -ruN a/src/nvidia/src/kernel/gpu/gsp/arch/hopper/kernel_gsp_gh100.c b/src/nvidia/src/kernel/gpu/gsp/arch/hopper/kernel_gsp_gh100.c
+--- a/src/nvidia/src/kernel/gpu/gsp/arch/hopper/kernel_gsp_gh100.c
++++ b/src/nvidia/src/kernel/gpu/gsp/arch/hopper/kernel_gsp_gh100.c
+@@ -1002,6 +1002,13 @@
+  * @return NV_OK if GSP-RM RISCV boot was successful.
+  *         Appropriate NV_ERR_xxx value otherwise.
+  */
++extern int surface_hib_bootmode; /* nv.c */
++NV_STATUS kgspSurfaceHibReplay(OBJGPU *pGpu, KernelGsp *pKernelGsp); /* kernel_gsp.c */
++int surface_hib_cold_normal = 0; /* set by gpu_suspend.c around the resume bootstrap (bootmode=4) */
++int surface_hib_cold_load = 0;   /* iter62: set by gpu_suspend.c around gpuStateLoad after a cold-normal resume boot: engine load errors are logged, not fatal */
++NV_STATUS GspMsgQueueSurfaceHibReinit(OBJGPU *pGpu, MESSAGE_QUEUE_INFO *pMQI);
++NV_STATUS kgspSurfaceHibPrepareInit(OBJGPU *pGpu, KernelGsp *pKernelGsp);
++void kgspSurfaceHibFreeInit(OBJGPU *pGpu, KernelGsp *pKernelGsp);
+ /* surface-hib: debug dump of GSP/SEC2/WPR state around hibernate SR */
+ void kgspSurfaceHibDump(OBJGPU *pGpu, KernelGsp *pKernelGsp, const char *tag);
+ void
+@@ -1228,7 +1235,7 @@
+ tdisp_gsprm_init:
+     NV_PRINTF(LEVEL_INFO, "Waiting for GSP fw RM to be ready...\n");
+ 
+-    if (bootMode == KGSP_BOOT_MODE_NORMAL)
++    if ((bootMode == KGSP_BOOT_MODE_NORMAL) && !surface_hib_cold_normal)
+     {
+         //
+         // For normal boot, link the status queue.
+@@ -1241,6 +1248,31 @@
+         //
+         NV_ASSERT_OK_OR_RETURN(kgspSendInitRpcs(pGpu, pKernelGsp));
+     }
++    else if (surface_hib_cold_normal || ((surface_hib_bootmode == 3) && pGpu->pGpuArch->bGpuArchIsZeroFb))
++    {
++        //
++        // surface-hib (iter35): after a hibernate through a real reset the FMC
++        // starts GSP-RM cold: it sits in its init function polling the command
++        // queue for GSP_INIT (hibsess34a: PC 0x1ad29b8). Give it what it waits
++        // for instead of waiting for RESUME_DONE.
++        //
++        NV_STATUS chStatus;
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: cold-init: bootMode 0x%x, sending GSP_INIT instead of waiting for RESUME_DONE\n", bootMode);
++        chStatus = GspMsgQueueSurfaceHibReinit(pGpu, pKernelGsp->pRpc->pMessageQueueInfo);
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: cold-init: queue reinit status=0x%x\n", chStatus);
++        NV_ASSERT_OK_OR_RETURN(chStatus);
++        chStatus = GspStatusQueueInit(pGpu, &pKernelGsp->pRpc->pMessageQueueInfo);
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: cold-init: status queue link status=0x%x\n", chStatus);
++        NV_ASSERT_OK_OR_RETURN(chStatus);
++        chStatus = kgspSurfaceHibPrepareInit(pGpu, pKernelGsp);
++        NV_ASSERT_OK_OR_RETURN(chStatus);
++        chStatus = kgspSendInitRpcs(pGpu, pKernelGsp);
++        kgspSurfaceHibFreeInit(pGpu, pKernelGsp);
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: cold-init: GSP_INIT status=0x%x\n", chStatus);
++        NV_ASSERT_OK_OR_RETURN(chStatus);
++        chStatus = kgspSurfaceHibReplay(pGpu, pKernelGsp);
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: cold-init: RPC replay status=0x%x\n", chStatus);
++    }
+     else
+     {
+         NV_ASSERT_OK_OR_RETURN(kgspWaitForRmResumeDone(pGpu, pKernelGsp));
+diff -ruN a/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c b/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
+--- a/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
++++ b/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
+@@ -36,6 +36,10 @@
+ #include "kernel/diagnostics/nv_debug_dump.h"
+ #include "kernel/gpu/subdevice/subdevice.h"
+ #include "kernel/gpu/fifo/kernel_channel.h"
++#include "kernel/gpu/fifo/kernel_channel_group.h" // surface-hib iter64
++#include "kernel/gpu/fifo/kernel_channel_group_api.h"
++#include "kernel/gpu/gr/kernel_graphics_context.h" // surface-hib iter68
++#include "kernel/gpu/fifo/kernel_fifo.h"
+ #include "kernel/gpu/gsp/gsp_trace_rats_macro.h"
+ #include "kernel/gpu/intr/engine_idx.h"
+ #include "kernel/gpu/mem_mgr/heap.h"
+@@ -54,6 +58,11 @@
+ #include "gpu/external_device/external_device.h"
+ #include "kernel/platform/platform_request_handler.h"
+ #include "class/cl2080.h" // NV20_SUBDEVICE_0
++#include "class/cl0000.h" // NV01_ROOT (surface-hib iter58)
++#include "class/cl0080.h" // NV01_DEVICE_0 (surface-hib iter58)
++#ifndef KERNEL_PID
++#define KERNEL_PID (0xFFFFFFFFULL)
++#endif
+ #include "ctrl/ctrl2080/ctrl2080nvd.h"
+ #include "liblogdecode.h"
+ #include "libelf.h"
+@@ -552,6 +561,403 @@
+     return bSync ? _kgspRpcRecvPoll(pGpu, pRpc, func, sequence) : NV_OK;
+ }
+ 
++/*
++ * surface-hib (iter55): RPC record / replay.
++ * A hibernate on a zero-FB chip loses all GSP-RM state (hibsess54a: a fresh
++ * GSP-RM accepts GSP_INIT but has none of the kernel RM's objects). Keep a
++ * copy of every RM RPC sent since GSP_INIT (minus the ones for objects that
++ * were freed since) and send them again to the fresh GSP-RM at resume.
++ * All of this runs under the GPU lock (kgspSendRpc asserts it).
++ */
++extern int surface_hib_rpcrec; /* nv.c: 0 off, 1 record + replay, 2 record only */
++
++typedef struct SURFACE_HIB_REC
++{
++    struct SURFACE_HIB_REC *pNext;
++    struct SURFACE_HIB_REC *pPrev;
++    NvU32 func;
++    NvU32 hClient;
++    NvU32 hObject;
++    NvU32 hParent;
++    NvU32 cmd;
++    NvU32 seq;
++    NvU32 result;
++    NvU32 status;
++    NvU8  bTagged;
++    NvU8  bAllocLike;
++    NvU8  bCont;
++    NvU8  bHasSeq;
++    NvU8  bWaited;
++    NvU32 length;
++    NvU32 copyLen; /* iter60: bytes really sent (whole queue elements), >= length */
++    NvU32 storeLen; /* iter101: bytes kept in data[] (controls: length; rest sent as zeros) */
++    NvU8  data[];
++} SURFACE_HIB_REC;
++
++#define SURFACE_HIB_REC_MAX_BYTES (1024ULL * 1024 * 1024) /* iter101: was 192 MiB of 4 KiB elements, full after ~20 h of desktop use */
++#define SURFACE_HIB_SET_MAX       2048
++
++static SURFACE_HIB_REC *s_shRecHead;
++static SURFACE_HIB_REC *s_shRecTail;
++static NvU64  s_shRecBytes;
++static NvU32  s_shRecLive;
++static NvU64  s_shRecTotal;
++static NvU64  s_shRecPruned;
++static NvU64  s_shRecDeduped;
++static NvU64  s_shRecFrees;
++static NvBool s_shRecBroken;
++static NvBool s_shRecReplaying;
++static NvU64  s_shRecPmSkipped;
++extern int surface_hib_recpm; /* nv.c */
++/* iter101: read-only state for user space (nv.c module params) */
++extern int surface_hib_rec_broken;
++extern unsigned int surface_hib_rec_kb;
++extern unsigned int surface_hib_rec_live;
++static NvU32 s_shRecNextStats = 16384;
++void kgspSurfaceHibRecStats(OBJGPU *pGpu, const char *tag);
++static void _surfaceHibRecExport(void)
++{
++    surface_hib_rec_broken = s_shRecBroken ? 1 : 0;
++    surface_hib_rec_kb = (unsigned int)(s_shRecBytes >> 10);
++    surface_hib_rec_live = s_shRecLive;
++}
++static NvBool s_shLastRecorded;
++static NvU32  s_shSet[SURFACE_HIB_SET_MAX];
++
++static void _surfaceHibRecUnlink(SURFACE_HIB_REC *r)
++{
++    if (r->pPrev) r->pPrev->pNext = r->pNext; else s_shRecHead = r->pNext;
++    if (r->pNext) r->pNext->pPrev = r->pPrev; else s_shRecTail = r->pPrev;
++    s_shRecBytes -= r->storeLen;
++    s_shRecLive--;
++    s_shRecPruned++;
++    portMemFree(r);
++}
++
++static NvBool _surfaceHibInSet(NvU32 n, NvU32 h)
++{
++    NvU32 i;
++    for (i = 0; i < n; i++)
++        if (s_shSet[i] == h) return NV_TRUE;
++    return NV_FALSE;
++}
++
++static void _surfaceHibRecPrune(NvU32 hClient, NvU32 hObject)
++{
++    SURFACE_HIB_REC *r, *n;
++    NvU32 cnt = 0;
++
++    s_shRecFrees++;
++    _surfaceHibRecExport();
++    if ((hObject != 0) && (hObject != hClient))
++    {
++        s_shSet[cnt++] = hObject;
++        for (r = s_shRecHead; r != NULL; r = r->pNext)
++        {
++            if (r->bTagged && r->bAllocLike && !r->bCont && (r->hClient == hClient) &&
++                _surfaceHibInSet(cnt, r->hParent) && !_surfaceHibInSet(cnt, r->hObject))
++            {
++                if (cnt < SURFACE_HIB_SET_MAX)
++                    s_shSet[cnt++] = r->hObject;
++            }
++        }
++    }
++    for (r = s_shRecHead; r != NULL; r = n)
++    {
++        n = r->pNext;
++        if (!r->bTagged || (r->hClient != hClient))
++            continue;
++        if ((cnt == 0) || _surfaceHibInSet(cnt, r->hObject))
++            _surfaceHibRecUnlink(r);
++    }
++}
++
++static NvU64 s_shRecKeptVas;
++
++static NvBool _surfaceHibKeepDevVas(NvU32 hClient, NvU32 hObject, NvU32 *phDevice)
++{
++    SURFACE_HIB_REC *r, *pAlloc = NULL;
++    NvBool bCtrl = NV_FALSE;
++    rpc_message_header_v *rh;
++    rpc_gsp_rm_alloc_v03_00 *a;
++
++    if ((hObject == 0) || (hObject == hClient))
++        return NV_FALSE;
++    for (r = s_shRecHead; r != NULL; r = r->pNext)
++    {
++        if (!r->bTagged || r->bCont || (r->hClient != hClient) || (r->hObject != hObject))
++            continue;
++        if ((r->func == NV_VGPU_MSG_FUNCTION_GSP_RM_ALLOC) && (r->cmd == 0x90f1))
++            pAlloc = r;
++        else if ((r->func == NV_VGPU_MSG_FUNCTION_GSP_RM_CONTROL) && (r->cmd == 0x90f10106))
++            bCtrl = NV_TRUE;
++    }
++    if ((pAlloc == NULL) || !bCtrl)
++        return NV_FALSE;
++    rh = (rpc_message_header_v *)pAlloc->data;
++    a = (rpc_gsp_rm_alloc_v03_00 *)rh->rpc_message_data;
++    if (pAlloc->storeLen < sizeof(*rh) + sizeof(*a) + sizeof(NvU32))
++        return NV_FALSE;
++    if (*(NvU32 *)a->params != 0x3 /* NV_VASPACE_ALLOCATION_INDEX_GPU_DEVICE */)
++        return NV_FALSE;
++    // Re-tag to the device: pruned when the device or the client goes, never
++    // by a later reuse of the temporary handle.
++    *phDevice = pAlloc->hParent;
++    for (r = s_shRecHead; r != NULL; r = r->pNext)
++    {
++        if (r->bTagged && (r->hClient == hClient) && (r->hObject == hObject))
++        {
++            r->hObject = *phDevice;
++            r->bAllocLike = 0;
++        }
++    }
++    return NV_TRUE;
++}
++
++static void _surfaceHibRecord(OBJGPU *pGpu, OBJRPC *pRpc, NvBool bHasSeq)
++{
++    rpc_message_header_v *h = rpcGetVgpuMessageHeader(pRpc);
++    SURFACE_HIB_REC *r;
++    SURFACE_HIB_REC t;
++    NvBool bWasRecorded = s_shLastRecorded;
++    NvU32 copyLen;
++    NvU32 storeLen;
++
++    s_shLastRecorded = NV_FALSE;
++    if ((surface_hib_rpcrec == 0) || s_shRecReplaying || s_shRecBroken)
++        return;
++    if ((pGpu->pGpuArch == NULL) || !pGpu->pGpuArch->bGpuArchIsZeroFb)
++        return;
++    if ((h->length < sizeof(*h)) || (h->length > pRpc->maxRpcSize))
++        return;
++
++    /*
++     * iter60: the header length of GSP_RM_ALLOC does not include the alloc
++     * params (rpcRmApiAlloc_GSP), but the queue sends whole elements, so
++     * GSP-RM reads them anyway. Record what is really sent.
++     */
++    copyLen = h->length;
++    if (pRpc->pMessageQueueInfo != NULL)
++    {
++        NvU32 hdr = (NvU32)pRpc->pMessageQueueInfo->queueElementHdrSize;
++        NvU32 emin = (NvU32)pRpc->pMessageQueueInfo->queueElementSizeMin;
++        if ((emin != 0) && (emin > hdr))
++            copyLen = NV_ALIGN_UP(hdr + h->length, emin) - hdr;
++        if (copyLen > pRpc->maxRpcSize)
++            copyLen = pRpc->maxRpcSize;
++        if (copyLen < h->length)
++            copyLen = h->length;
++    }
++
++    s_shRecTotal++;
++    portMemSet(&t, 0, sizeof(t));
++    t.func = h->function;
++    switch (h->function)
++    {
++        case NV_VGPU_MSG_FUNCTION_GSP_RM_ALLOC:
++        {
++            rpc_gsp_rm_alloc_v03_00 *a = (rpc_gsp_rm_alloc_v03_00 *)h->rpc_message_data;
++            t.bTagged = 1; t.bAllocLike = 1;
++            t.hClient = a->hClient; t.hObject = a->hObject; t.hParent = a->hParent; t.cmd = a->hClass;
++            break;
++        }
++        case NV_VGPU_MSG_FUNCTION_GSP_RM_CONTROL:
++        {
++            rpc_gsp_rm_control_v03_00 *c = (rpc_gsp_rm_control_v03_00 *)h->rpc_message_data;
++            t.bTagged = 1;
++            t.hClient = c->hClient; t.hObject = c->hObject; t.cmd = c->cmd;
++            //
++            // iter66: controls sent inside the RM suspend/resume code path
++            // (state unload: "disable channel scheduling" and friends; state
++            // load re-sends its own) must not be replayed into a fresh GSP-RM
++            // (hibsess66a: no channel made progress after the replay).
++            //
++            if ((surface_hib_recpm != 0) && pGpu->getProperty(pGpu, PDB_PROP_GPU_IN_PM_CODEPATH))
++            {
++                if (s_shRecPmSkipped < 80)
++                    NV_PRINTF(LEVEL_ERROR, "surface-hib: rpcrec: PM-path control not recorded #%llu cmd=0x%x hClient=%x hObject=%x\n",
++                              s_shRecPmSkipped, c->cmd, c->hClient, c->hObject);
++                s_shRecPmSkipped++;
++                return;
++            }
++            break;
++        }
++        case NV_VGPU_MSG_FUNCTION_ALLOC_MEMORY:
++        {
++            rpc_alloc_memory_v13_01 *m = (rpc_alloc_memory_v13_01 *)h->rpc_message_data;
++            t.bTagged = 1; t.bAllocLike = 1;
++            t.hClient = m->hClient; t.hObject = m->hMemory; t.hParent = m->hDevice; t.cmd = m->hClass;
++            break;
++        }
++        case NV_VGPU_MSG_FUNCTION_DUP_OBJECT:
++        {
++            rpc_dup_object_v03_00 *d = (rpc_dup_object_v03_00 *)h->rpc_message_data;
++            t.bTagged = 1; t.bAllocLike = 1;
++            t.hClient = d->params.hClient; t.hObject = d->params.hObject; t.hParent = d->params.hParent;
++            break;
++        }
++        case NV_VGPU_MSG_FUNCTION_FREE:
++        {
++            rpc_free_v03_00 *f = (rpc_free_v03_00 *)h->rpc_message_data;
++            NvU32 hDev = 0;
++            //
++            // iter64: gvaspaceCopyServerRmReservedPdesToServerRm gives GSP-RM the
++            // page directory of a device's default VA space through a temporary
++            // FERMI_VASPACE_A handle (index GPU_DEVICE): alloc, control
++            // COPY_SERVER_RESERVED_PDES, free. The effect outlives the handle
++            // (hibsess61a/63a: without it the channels of that VA space fail
++            // with 0x40). Keep alloc + control + free, tied to the device.
++            //
++            if (_surfaceHibKeepDevVas(f->params.hRoot, f->params.hObjectOld, &hDev))
++            {
++                t.bTagged = 1;
++                t.hClient = f->params.hRoot; t.hObject = hDev; t.cmd = 0x90f1f4ee;
++                s_shRecKeptVas++;
++                break;
++            }
++            _surfaceHibRecPrune(f->params.hRoot, f->params.hObjectOld);
++            return;
++        }
++        case NV_VGPU_MSG_FUNCTION_CONTINUATION_RECORD:
++        {
++            if (!bWasRecorded || (s_shRecTail == NULL))
++                return;
++            t.bCont = 1;
++            t.bTagged = s_shRecTail->bTagged; t.bAllocLike = s_shRecTail->bAllocLike;
++            t.hClient = s_shRecTail->hClient; t.hObject = s_shRecTail->hObject;
++            t.hParent = s_shRecTail->hParent; t.cmd = s_shRecTail->cmd;
++            break;
++        }
++        case NV_VGPU_MSG_FUNCTION_LOG:
++            return;
++        default:
++            break;
++    }
++
++    // Same control as the record just before it (a polling loop): keep one.
++    if ((h->function == NV_VGPU_MSG_FUNCTION_GSP_RM_CONTROL) && (s_shRecTail != NULL) &&
++        (h->length < pRpc->maxRpcSize) && !s_shRecTail->bCont &&
++        (s_shRecTail->func == t.func) && (s_shRecTail->hClient == t.hClient) &&
++        (s_shRecTail->hObject == t.hObject) && (s_shRecTail->cmd == t.cmd) &&
++        (s_shRecTail->length == h->length) &&
++        (portMemCmp(s_shRecTail->data + sizeof(*h), (NvU8 *)h + sizeof(*h), h->length - sizeof(*h)) == 0))
++    {
++        s_shRecDeduped++;
++        return;
++    }
++
++    //
++    // iter101: a control carries all its params inside h->length (rpcRmApiControl_GSP:
++    // rpc_params_size = sizeof(rpc_gsp_rm_control) + paramsSize); only GSP_RM_ALLOC
++    // needs the whole queue element (iter60). Keep just the real bytes of a control,
++    // the replay sends the rest of the element as zeros.
++    //
++    storeLen = copyLen;
++    if ((h->function == NV_VGPU_MSG_FUNCTION_GSP_RM_CONTROL) && (h->length < copyLen))
++        storeLen = h->length;
++
++    if (s_shRecBytes + storeLen > SURFACE_HIB_REC_MAX_BYTES)
++    {
++        s_shRecBroken = NV_TRUE;
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: rpcrec: over %llu bytes, recording stopped (no replay)\n",
++                  (NvU64)SURFACE_HIB_REC_MAX_BYTES);
++        kgspSurfaceHibRecStats(pGpu, "full");
++        _surfaceHibRecExport();
++        return;
++    }
++    r = portMemAllocNonPaged(sizeof(*r) + storeLen);
++    if (r == NULL)
++    {
++        s_shRecBroken = NV_TRUE;
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: rpcrec: out of memory, recording stopped (no replay)\n");
++        _surfaceHibRecExport();
++        return;
++    }
++    *r = t;
++    r->bHasSeq = bHasSeq;
++    r->seq = h->sequence;
++    r->length = h->length;
++    r->copyLen = copyLen;
++    r->storeLen = storeLen;
++    portMemCopy(r->data, storeLen, h, storeLen);
++    r->pNext = NULL;
++    r->pPrev = s_shRecTail;
++    if (s_shRecTail) s_shRecTail->pNext = r; else s_shRecHead = r;
++    s_shRecTail = r;
++    s_shRecBytes += r->storeLen;
++    s_shRecLive++;
++    s_shLastRecorded = NV_TRUE;
++    _surfaceHibRecExport();
++    // iter101: show what keeps growing (the record only shrinks when objects are freed)
++    if (s_shRecLive >= s_shRecNextStats)
++    {
++        s_shRecNextStats = s_shRecLive + 16384;
++        kgspSurfaceHibRecStats(pGpu, "grow");
++    }
++}
++
++static void _surfaceHibRecordResult(OBJRPC *pRpc, NvU32 expectedSequence, NV_STATUS pollStatus)
++{
++    rpc_message_header_v *h = rpcGetVgpuMessageHeader(pRpc);
++    SURFACE_HIB_REC *r;
++    NvU32 i;
++
++    if (s_shRecReplaying)
++        return;
++    for (r = s_shRecTail, i = 0; (r != NULL) && (i < 64); r = r->pPrev, i++)
++    {
++        if (r->bHasSeq && (r->seq == expectedSequence))
++        {
++            r->bWaited = 1;
++            r->result = (pollStatus == NV_OK) ? h->rpc_result : 0xffff0000 | (pollStatus & 0xffff);
++            r->status = 0;
++            if (pollStatus == NV_OK)
++            {
++                if (r->func == NV_VGPU_MSG_FUNCTION_GSP_RM_ALLOC)
++                    r->status = ((rpc_gsp_rm_alloc_v03_00 *)h->rpc_message_data)->status;
++                else if (r->func == NV_VGPU_MSG_FUNCTION_GSP_RM_CONTROL)
++                    r->status = ((rpc_gsp_rm_control_v03_00 *)h->rpc_message_data)->status;
++            }
++            return;
++        }
++    }
++}
++
++void kgspSurfaceHibRecStats(OBJGPU *pGpu, const char *tag)
++{
++    static struct { NvU32 func; NvU32 cmd; NvU32 n; NvU64 bytes; } top[512]; /* iter101: was 48 on the stack, hid most types */
++    SURFACE_HIB_REC *r;
++    NvU32 nTop = 0, i, k;
++
++    NV_PRINTF(LEVEL_ERROR, "surface-hib: rpcrec[%s]: sent=%llu live=%u bytes=%llu pruned=%llu deduped=%llu frees=%llu broken=%d mode=%d hInternal=%x/%x/%x\n",
++              tag, s_shRecTotal, s_shRecLive, s_shRecBytes, s_shRecPruned, s_shRecDeduped, s_shRecFrees,
++              (int)s_shRecBroken, surface_hib_rpcrec,
++              pGpu->hInternalClient, pGpu->hInternalDevice, pGpu->hInternalSubdevice);
++    NV_PRINTF(LEVEL_ERROR, "surface-hib: rpcrec[%s]: device-vaspace PDE copies kept=%llu\n", tag, s_shRecKeptVas);
++    for (r = s_shRecHead; r != NULL; r = r->pNext)
++    {
++        for (i = 0; i < nTop; i++)
++            if ((top[i].func == r->func) && (top[i].cmd == r->cmd)) break;
++        if (i == nTop)
++        {
++            if (nTop == 512) continue;
++            top[i].func = r->func; top[i].cmd = r->cmd; top[i].n = 0; top[i].bytes = 0;
++            nTop++;
++        }
++        top[i].n++; top[i].bytes += r->storeLen;
++    }
++    for (k = 0; k < 24; k++)
++    {
++        NvU32 best = 0xffffffff;
++        for (i = 0; i < nTop; i++)
++            if ((top[i].n != 0) && ((best == 0xffffffff) || (top[i].n > top[best].n))) best = i;
++        if (best == 0xffffffff) break;
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: rpcrec[%s]: top fn=%u cmd/class=0x%x count=%u bytes=%llu\n",
++                  tag, top[best].func, top[best].cmd, top[best].n, top[best].bytes);
++        top[best].n = 0;
++    }
++}
++
+ static NV_STATUS
+ _kgspRpcSendMessage
+ (
+@@ -567,6 +973,8 @@
+     else
+         vgpuHeader->sequence = 0;
+ 
++    _surfaceHibRecord(pGpu, pRpc, pSequence != NULL);
++
+     return kgspSendRpc(pGpu, GPU_GET_KERNEL_GSP(pGpu), NVDM_TYPE_RM_RPC, vgpuHeader->length, NV_FALSE);
+ }
+ 
+@@ -3919,7 +4327,9 @@
+     NvU32   expectedSequence
+ )
+ {
+-    return kgspRecvPoll_IMPL(pGpu, GPU_GET_KERNEL_GSP(pGpu), expectedFunc, expectedSequence, NULL, NULL);
++    NV_STATUS shStatus = kgspRecvPoll_IMPL(pGpu, GPU_GET_KERNEL_GSP(pGpu), expectedFunc, expectedSequence, NULL, NULL);
++    _surfaceHibRecordResult(pRpc, expectedSequence, shStatus);
++    return shStatus;
+ }
+ 
+ /*!
+@@ -6382,6 +6792,627 @@
+     return status;
+ }
+ 
++/*
++ * surface-hib (iter41): the GSP_INIT input (encoded system info + packed
++ * registry) is freed at the end of kgspInitRm. The cold-init resume path
++ * (kgspBootstrap_GH100, surface_hib_bootmode=3) has to build it again.
++ */
++NV_STATUS
++kgspSurfaceHibPrepareInit(OBJGPU *pGpu, KernelGsp *pKernelGsp)
++{
++    NV_STATUS status;
++
++    if (pKernelGsp->pRegTable == NULL)
++    {
++        status = _kgspPrepareRegistry(pGpu, pKernelGsp);
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: cold-init: prepare registry status=0x%x size=%u\n",
++                  status, (NvU32)pKernelGsp->regTableSize);
++        if (status != NV_OK)
++            return status;
++    }
++    if (pKernelGsp->pEncodedSystemInfo == NULL)
++    {
++        status = _kgspPrepareSystemInfo(pGpu, pKernelGsp);
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: cold-init: prepare system info status=0x%x keys=%u\n",
++                  status, (NvU32)pKernelGsp->encodedSystemInfoCount);
++        if (status != NV_OK)
++            return status;
++    }
++    return NV_OK;
++}
++
++void
++kgspSurfaceHibFreeInit(OBJGPU *pGpu, KernelGsp *pKernelGsp)
++{
++    portMemFree(pKernelGsp->pEncodedSystemInfo);
++    pKernelGsp->pEncodedSystemInfo = NULL;
++    portMemFree(pKernelGsp->pRegTable);
++    pKernelGsp->pRegTable = NULL;
++}
++
++
++/*
++ * surface-hib (iter58): probe the fresh GSP-RM with hand-made allocs
++ * (scratch client + device + subdevice), to tell "GSP-RM refuses any device"
++ * from "this recorded request is refused".
++ */
++static NV_STATUS
++_surfaceHibProbe(OBJGPU *pGpu, const char *tag, NvU32 n)
++{
++    RM_API *pRmApi = GPU_GET_PHYSICAL_RMAPI(pGpu);
++    NvHandle hC = 0xc1e7e500 + n, hD = 0x7e570080, hS = 0x7e572080;
++    NV0000_ALLOC_PARAMETERS rp = {0};
++    NV0080_ALLOC_PARAMETERS dp = {0};
++    NV2080_ALLOC_PARAMETERS sp = {0};
++    NV_STATUS stR, stD = 0xffff, stD2 = 0xffff, stS = 0xffff, stF;
++
++    rp.hClient = hC;
++    rp.processID = KERNEL_PID;
++    stR = pRmApi->AllocWithHandle(pRmApi, hC, NV01_NULL_OBJECT, NV01_NULL_OBJECT, NV01_ROOT, &rp, sizeof(rp));
++    if (stR == NV_OK)
++    {
++        stD = pRmApi->AllocWithHandle(pRmApi, hC, hC, hD, NV01_DEVICE_0, &dp, sizeof(dp));
++        if (stD != NV_OK)
++        {
++            dp.hClientShare = hC;
++            stD2 = pRmApi->AllocWithHandle(pRmApi, hC, hC, hD, NV01_DEVICE_0, &dp, sizeof(dp));
++        }
++        if ((stD == NV_OK) || (stD2 == NV_OK))
++            stS = pRmApi->AllocWithHandle(pRmApi, hC, hD, hS, NV20_SUBDEVICE_0, &sp, sizeof(sp));
++    }
++    stF = pRmApi->Free(pRmApi, hC, hC);
++    NV_PRINTF(LEVEL_ERROR, "surface-hib: probe[%s]: root=0x%x device(share 0)=0x%x device(share self)=0x%x subdevice=0x%x free=0x%x\n",
++              tag, stR, stD, stD2, stS, stF);
++    return ((stD == NV_OK) || (stD2 == NV_OK)) ? NV_OK : NV_ERR_INVALID_ARGUMENT;
++}
++
++/*
++ * surface-hib (iter64): the replayed channel allocs make the fresh GSP-RM set
++ * up RAMFC (and maybe USERD) again, so GP_GET/GP_PUT restart while user space
++ * keeps its old put index (hibsess63a: Xid 31 one second after thaw). All of
++ * this memory is system RAM on a zero-FB chip and came back with the image:
++ * copy RAMFC + USERD of every channel before the replay, write them back
++ * after it. The engine (GR) context buffer is only checksummed for now.
++ * surface_hib_chanstate: 0 off, 1 restore, 2 compare/log only.
++ */
++extern int surface_hib_chanstate; /* nv.c */
++
++#define SH_CHAN_MAX   512
++#define SH_CHAN_BYTES 0x200
++
++typedef struct
++{
++    KernelChannel *pKc;
++    NvU32  chid;
++    NvU8   bRamfc, bUserd, bCtx;
++    NvU64  ctxSize, ctxSum;
++    NvU32  ramfc[SH_CHAN_BYTES / 4];
++    NvU32  userd[SH_CHAN_BYTES / 4];
++} SH_CHAN;
++
++static SH_CHAN *s_shChan;
++static NvU32    s_shChanN;
++
++static NvU64 _surfaceHibSum(OBJGPU *pGpu, MEMORY_DESCRIPTOR *pMemDesc, NvU64 *pSize)
++{
++    NvU64 size = memdescGetSize(pMemDesc), sum = 0, i;
++    NvU64 *p = (NvU64 *)memdescMapInternal(pGpu, pMemDesc, TRANSFER_FLAGS_NONE);
++    *pSize = size;
++    if (p == NULL)
++        return 0xdeadULL;
++    for (i = 0; i < size / 8; i++)
++        sum = (sum << 1 | sum >> 63) ^ p[i];
++    memdescUnmapInternal(pGpu, pMemDesc, TRANSFER_FLAGS_NONE);
++    return sum;
++}
++
++static NvBool _surfaceHibCopy(OBJGPU *pGpu, MEMORY_DESCRIPTOR *pMemDesc, NvU32 *pBuf, NvBool bWrite)
++{
++    NvU8 *p;
++    if ((pMemDesc == NULL) || (memdescGetSize(pMemDesc) < SH_CHAN_BYTES))
++        return NV_FALSE;
++    p = (NvU8 *)memdescMapInternal(pGpu, pMemDesc, TRANSFER_FLAGS_NONE);
++    if (p == NULL)
++        return NV_FALSE;
++    if (bWrite)
++        portMemCopy(p, SH_CHAN_BYTES, pBuf, SH_CHAN_BYTES);
++    else
++        portMemCopy(pBuf, SH_CHAN_BYTES, p, SH_CHAN_BYTES);
++    memdescUnmapInternal(pGpu, pMemDesc, TRANSFER_FLAGS_NONE);
++    return NV_TRUE;
++}
++
++static MEMORY_DESCRIPTOR *_surfaceHibCtxDesc(OBJGPU *pGpu, KernelChannel *pKc)
++{
++    MEMORY_DESCRIPTOR *pMemDesc = NULL;
++    if ((pKc->pKernelChannelGroupApi == NULL) || (pKc->pKernelChannelGroupApi->pKernelChannelGroup == NULL) ||
++        (pKc->pKernelChannelGroupApi->pKernelChannelGroup->ppEngCtxDesc == NULL))
++        return NULL;
++    kchangrpGetEngineContextMemDesc(pGpu, pKc->pKernelChannelGroupApi->pKernelChannelGroup, &pMemDesc);
++    return pMemDesc;
++}
++
++/*
++ * surface-hib (iter68): the replayed context allocs/promotes make the fresh
++ * GSP-RM write its golden image into every GR context buffer (hibsess67a:
++ * Xid 13 INSTR_RAM_ACCESS_OUT_OF_BOUNDS on the first 3D channel that ran).
++ * The buffers are system RAM and came back with the image, so keep a full
++ * copy of each per-context buffer before the replay and write it back after.
++ * chanstate: 1 = restore RAMFC/USERD + ctx buffers, 2 = log only,
++ * 3 = restore RAMFC/USERD only (iter64-66 behaviour).
++ */
++#define SH_CTX_MAX       256
++#define SH_CTX_COPY_MAX  (8ULL << 20)
++
++typedef struct
++{
++    MEMORY_DESCRIPTOR *pMemDesc;
++    NvU64  size, sum;
++    NvU8  *pCopy;
++    NvU32  chid;
++    const char *kind;
++} SH_CTXBUF;
++
++static SH_CTXBUF s_shCtx[SH_CTX_MAX];
++static NvU32     s_shCtxN;
++
++static void _surfaceHibCtxAdd(OBJGPU *pGpu, MEMORY_DESCRIPTOR *pMemDesc, NvU32 chid, const char *kind)
++{
++    SH_CTXBUF *b;
++    NvU64 *p;
++    NvU64 i, sum = 0;
++    NvU32 k;
++
++    if ((pMemDesc == NULL) || (s_shCtxN >= SH_CTX_MAX))
++        return;
++    for (k = 0; k < s_shCtxN; k++)
++        if (s_shCtx[k].pMemDesc == pMemDesc)
++            return;
++    b = &s_shCtx[s_shCtxN];
++    portMemSet(b, 0, sizeof(*b));
++    b->pMemDesc = pMemDesc;
++    b->size = memdescGetSize(pMemDesc);
++    b->chid = chid;
++    b->kind = kind;
++    if (b->size == 0)
++        return;
++    p = (NvU64 *)memdescMapInternal(pGpu, pMemDesc, TRANSFER_FLAGS_NONE);
++    if (p == NULL)
++    {
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: ctxbuf: ch %u %s size 0x%llx: map failed\n", chid, kind, b->size);
++        return;
++    }
++    for (i = 0; i < b->size / 8; i++)
++        sum = (sum << 1 | sum >> 63) ^ p[i];
++    b->sum = sum;
++    if (b->size <= SH_CTX_COPY_MAX)
++    {
++        b->pCopy = portMemAllocNonPaged(b->size);
++        if (b->pCopy != NULL)
++            portMemCopy(b->pCopy, b->size, p, b->size);
++    }
++    memdescUnmapInternal(pGpu, pMemDesc, TRANSFER_FLAGS_NONE);
++    s_shCtxN++;
++}
++
++static void _surfaceHibCtxSave(OBJGPU *pGpu, KernelChannel *pKc)
++{
++    KernelGraphicsContext *pKgrctx = NULL;
++    KernelGraphicsContextUnicast *pU = NULL;
++    NvBool bHas = (pKc->hKernelGraphicsContext != NV01_NULL_OBJECT) ||
++                  ((pKc->pKernelChannelGroupApi != NULL) &&
++                   (pKc->pKernelChannelGroupApi->hKernelGraphicsContext != NV01_NULL_OBJECT));
++
++    if (!bHas || (kgrctxFromKernelChannel(pKc, &pKgrctx) != NV_OK) || (pKgrctx == NULL) ||
++        (pKgrctx->pShared == NULL) || (kgrctxGetUnicast(pGpu, pKgrctx, &pU) != NV_OK) || (pU == NULL))
++        return;
++    _surfaceHibCtxAdd(pGpu, pU->pMainCtxBuffer, pKc->ChID, "main");
++    _surfaceHibCtxAdd(pGpu, pU->ctxPatchBuffer.pMemDesc, pKc->ChID, "patch");
++    _surfaceHibCtxAdd(pGpu, pU->pmCtxswBuffer.pMemDesc, pKc->ChID, "pm");
++    _surfaceHibCtxAdd(pGpu, pU->zcullCtxswBuffer.pMemDesc, pKc->ChID, "zcull");
++    _surfaceHibCtxAdd(pGpu, pU->preemptCtxswBuffer.pMemDesc, pKc->ChID, "preempt");
++    _surfaceHibCtxAdd(pGpu, pU->spillCtxswBuffer.pMemDesc, pKc->ChID, "spill");
++    _surfaceHibCtxAdd(pGpu, pU->betaCBCtxswBuffer.pMemDesc, pKc->ChID, "betacb");
++    _surfaceHibCtxAdd(pGpu, pU->pagepoolCtxswBuffer.pMemDesc, pKc->ChID, "pagepool");
++    _surfaceHibCtxAdd(pGpu, pU->rtvCbCtxswBuffer.pMemDesc, pKc->ChID, "rtvcb");
++    _surfaceHibCtxAdd(pGpu, pU->setupCtxswBuffer.pMemDesc, pKc->ChID, "setup");
++}
++
++static void _surfaceHibCtxRestore(OBJGPU *pGpu)
++{
++    NvU32 k, nChanged = 0, nWritten = 0, nNoCopy = 0, nDetail = 0;
++    NvU64 bytes = 0;
++
++    for (k = 0; k < s_shCtxN; k++)
++    {
++        SH_CTXBUF *b = &s_shCtx[k];
++        NvU64 *p = (NvU64 *)memdescMapInternal(pGpu, b->pMemDesc, TRANSFER_FLAGS_NONE);
++        NvU64 i, sum = 0, nDiff = 0, first = ~0ULL, last = 0;
++        NvBool bWrote = NV_FALSE;
++
++        if (p == NULL)
++        {
++            NV_PRINTF(LEVEL_ERROR, "surface-hib: ctxbuf: ch %u %s: map failed at restore\n", b->chid, b->kind);
++            if (b->pCopy != NULL) portMemFree(b->pCopy);
++            continue;
++        }
++        for (i = 0; i < b->size / 8; i++)
++            sum = (sum << 1 | sum >> 63) ^ p[i];
++        if (sum != b->sum)
++        {
++            nChanged++;
++            if (b->pCopy != NULL)
++            {
++                NvU32 *s = (NvU32 *)b->pCopy, *f = (NvU32 *)p;
++                NvU32 nPr = 0;
++                for (i = 0; i < b->size / 4; i++)
++                    if (s[i] != f[i])
++                    {
++                        if ((nDetail < 8) && (nPr < 16))
++                        {
++                            NV_PRINTF(LEVEL_ERROR, "surface-hib: ctxbuf: ch %u %s word 0x%llx saved %08x fresh %08x\n",
++                                      b->chid, b->kind, i, s[i], f[i]);
++                            nPr++;
++                        }
++                        nDiff++; if (first == ~0ULL) first = i; last = i;
++                    }
++                if (nPr != 0) nDetail++;
++                if (surface_hib_chanstate == 1)
++                {
++                    portMemCopy(p, b->size, b->pCopy, b->size);
++                    bWrote = NV_TRUE; nWritten++; bytes += b->size;
++                }
++            }
++            else
++            {
++                nNoCopy++;
++            }
++        }
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: ctxbuf: ch %u %s size 0x%llx sum %llx->%llx %s diffWords %llu (0x%llx..0x%llx)%s%s\n",
++                  b->chid, b->kind, b->size, b->sum, sum, (sum == b->sum) ? "same" : "CHANGED",
++                  nDiff, (first == ~0ULL) ? 0 : first, last,
++                  bWrote ? " WRITTEN BACK" : "", (b->pCopy == NULL) ? " (no copy)" : "");
++        memdescUnmapInternal(pGpu, b->pMemDesc, TRANSFER_FLAGS_NONE);
++        if (b->pCopy != NULL) portMemFree(b->pCopy);
++        b->pCopy = NULL;
++    }
++    NV_PRINTF(LEVEL_ERROR, "surface-hib: ctxbuf: %u buffers, changed %u, written back %u (%llu KiB), changed without copy %u (mode %d)\n",
++              s_shCtxN, nChanged, nWritten, bytes >> 10, nNoCopy, surface_hib_chanstate);
++    s_shCtxN = 0;
++}
++
++static NvU32 _surfaceHibChram(OBJGPU *pGpu, KernelChannel *pKc, NvU32 *pRunlist)
++{
++    KernelFifo *pKernelFifo = GPU_GET_KERNEL_FIFO(pGpu);
++    NvU32 base = 0, rl = kchannelGetRunlistId(pKc);
++    *pRunlist = rl;
++    if ((pKernelFifo == NULL) ||
++        (kfifoEngineInfoXlate_HAL(pGpu, pKernelFifo, ENGINE_INFO_TYPE_RUNLIST, rl,
++                                  ENGINE_INFO_TYPE_CHRAM_PRI_BASE, &base) != NV_OK) || (base == 0))
++        return 0xdead0000;
++    return GPU_REG_RD32(pGpu, base + pKc->ChID * 4);
++}
++
++/* iter66: one line per kernel channel: CHRAM register (bit1 enable, 2 next, 3 busy, 4 pbdma faulted,
++ * 5 eng faulted, 6 on pbdma, 7 on eng, 8 pending, 9 ctx reload, 10 pbdma busy, 11 eng busy, 12 acquire fail)
++ * and USERD GP_GET / GP_PUT. */
++void kgspSurfaceHibChanDump(OBJGPU *pGpu, const char *tag)
++{
++    static NvU32 u[SH_CHAN_BYTES / 4];
++    KernelFifo *pKernelFifo = GPU_GET_KERNEL_FIFO(pGpu);
++    KernelChannel *pKc;
++    CHANNEL_ITERATOR it;
++    NvU32 n = 0;
++
++    if ((pKernelFifo == NULL) || (pGpu->pGpuArch == NULL) || !pGpu->pGpuArch->bGpuArchIsZeroFb)
++        return;
++    kfifoGetChannelIterator(pGpu, pKernelFifo, &it, INVALID_RUNLIST_ID);
++    while ((n < 64) && (kfifoGetNextKernelChannel(pGpu, pKernelFifo, &it, &pKc) == NV_OK))
++    {
++        NvU32 rl = 0, chram = _surfaceHibChram(pGpu, pKc, &rl);
++        NvBool bU = _surfaceHibCopy(pGpu, pKc->pUserdSubDeviceMemDesc[0], u, NV_FALSE);
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: chandump[%s]: ch %u rl %u hClient=%x CHRAM=0x%x USERD GP_GET %x GP_PUT %x\n",
++                  tag, pKc->ChID, rl, RES_GET_CLIENT_HANDLE(pKc), chram, bU ? u[34] : 0xdead, bU ? u[35] : 0xdead);
++        n++;
++    }
++}
++
++static void _surfaceHibChanSave(OBJGPU *pGpu)
++{
++    KernelFifo *pKernelFifo = GPU_GET_KERNEL_FIFO(pGpu);
++    KernelChannel *pKc;
++    CHANNEL_ITERATOR it;
++    NvU32 nRamfc = 0, nUserd = 0, nCtx = 0;
++
++    s_shChanN = 0;
++    s_shCtxN = 0;
++    if ((surface_hib_chanstate == 0) || (pKernelFifo == NULL))
++        return;
++    if (s_shChan == NULL)
++        s_shChan = portMemAllocNonPaged(sizeof(SH_CHAN) * SH_CHAN_MAX);
++    if (s_shChan == NULL)
++        return;
++    kfifoGetChannelIterator(pGpu, pKernelFifo, &it, INVALID_RUNLIST_ID);
++    while ((s_shChanN < SH_CHAN_MAX) && (kfifoGetNextKernelChannel(pGpu, pKernelFifo, &it, &pKc) == NV_OK))
++    {
++        SH_CHAN *c = &s_shChan[s_shChanN++];
++        MEMORY_DESCRIPTOR *pCtx;
++        portMemSet(c, 0, sizeof(*c));
++        c->pKc = pKc;
++        c->chid = pKc->ChID;
++        if (pKc->pFifoHalData[0] != NULL)
++            c->bRamfc = _surfaceHibCopy(pGpu, pKc->pFifoHalData[0]->pInstanceBlockDesc, c->ramfc, NV_FALSE);
++        c->bUserd = _surfaceHibCopy(pGpu, pKc->pUserdSubDeviceMemDesc[0], c->userd, NV_FALSE);
++        pCtx = _surfaceHibCtxDesc(pGpu, pKc);
++        if (pCtx != NULL)
++        {
++            c->bCtx = 1;
++            c->ctxSum = _surfaceHibSum(pGpu, pCtx, &c->ctxSize);
++            _surfaceHibCtxAdd(pGpu, pCtx, pKc->ChID, "eng");
++        }
++        _surfaceHibCtxSave(pGpu, pKc);
++        nRamfc += c->bRamfc; nUserd += c->bUserd; nCtx += c->bCtx;
++    }
++    NV_PRINTF(LEVEL_ERROR, "surface-hib: chanstate: saved %u channels (ramfc %u, userd %u, engine ctx sums %u, ctx buffers %u), mode %d\n",
++              s_shChanN, nRamfc, nUserd, nCtx, s_shCtxN, surface_hib_chanstate);
++}
++
++static void _surfaceHibChanRestore(OBJGPU *pGpu)
++{
++    static NvU32 now[SH_CHAN_BYTES / 4];
++    NvU32 i, k, nR = 0, nU = 0;
++
++    for (i = 0; i < s_shChanN; i++)
++    {
++        SH_CHAN *c = &s_shChan[i];
++        KernelChannel *pKc = c->pKc;
++        NvU32 dR = 0, dU = 0, firstR = 0xffff, firstU = 0xffff;
++        NvU32 rNow0 = 0, rNow5 = 0, uNow34 = 0, uNow35 = 0;
++        NvU64 ctxNow = 0, ctxSize = 0;
++        MEMORY_DESCRIPTOR *pCtx;
++
++        if (c->bRamfc && (pKc->pFifoHalData[0] != NULL) &&
++            _surfaceHibCopy(pGpu, pKc->pFifoHalData[0]->pInstanceBlockDesc, now, NV_FALSE))
++        {
++            for (k = 0; k < SH_CHAN_BYTES / 4; k++)
++                if (now[k] != c->ramfc[k])
++                {
++                    if (dR < 40)
++                        NV_PRINTF(LEVEL_ERROR, "surface-hib: chanstate: ch %u rl? hClient=%x RAMFC[%u] saved %08x fresh %08x\n",
++                                  c->chid, RES_GET_CLIENT_HANDLE(pKc), k, c->ramfc[k], now[k]);
++                    dR++; if (firstR == 0xffff) firstR = k;
++                }
++            rNow0 = now[0]; rNow5 = now[5];
++            if ((dR != 0) && ((surface_hib_chanstate == 1) || (surface_hib_chanstate == 3)) &&
++                _surfaceHibCopy(pGpu, pKc->pFifoHalData[0]->pInstanceBlockDesc, c->ramfc, NV_TRUE))
++                nR++;
++        }
++        if (c->bUserd && _surfaceHibCopy(pGpu, pKc->pUserdSubDeviceMemDesc[0], now, NV_FALSE))
++        {
++            for (k = 0; k < SH_CHAN_BYTES / 4; k++)
++                if (now[k] != c->userd[k]) { dU++; if (firstU == 0xffff) firstU = k; }
++            uNow34 = now[34]; uNow35 = now[35];
++            if ((dU != 0) && ((surface_hib_chanstate == 1) || (surface_hib_chanstate == 3)) &&
++                _surfaceHibCopy(pGpu, pKc->pUserdSubDeviceMemDesc[0], c->userd, NV_TRUE))
++                nU++;
++        }
++        pCtx = _surfaceHibCtxDesc(pGpu, pKc);
++        if (c->bCtx && (pCtx != NULL))
++            ctxNow = _surfaceHibSum(pGpu, pCtx, &ctxSize);
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: chanstate: ch %u hClient=%x: RAMFC diff %u words (first %u) GP_PUT %x->%x GP_GET %x->%x; USERD diff %u (first %u) GP_GET %x->%x GP_PUT %x->%x; engine ctx %s size 0x%llx sum %llx->%llx\n",
++                  c->chid, RES_GET_CLIENT_HANDLE(pKc), dR, firstR,
++                  c->ramfc[0], rNow0, c->ramfc[5], rNow5,
++                  dU, firstU, c->userd[34], uNow34, c->userd[35], uNow35,
++                  !c->bCtx ? "none" : ((ctxNow == c->ctxSum) ? "same" : "CHANGED"), ctxSize, c->ctxSum, ctxNow);
++    }
++    NV_PRINTF(LEVEL_ERROR, "surface-hib: chanstate: %u channels, RAMFC written back %u, USERD written back %u (mode %d)\n",
++              s_shChanN, nR, nU, surface_hib_chanstate);
++    _surfaceHibCtxRestore(pGpu);
++    s_shChanN = 0;
++}
++
++/*
++ * surface-hib (iter55): send the recorded RM RPCs to the fresh GSP-RM
++ * (called right after a successful cold GSP_INIT at hibernate resume).
++ */
++extern void surface_hib_dispregs_dump(const char *tag); /* nv.c, iter76 */
++/* iter86: which replayed RPC changes the head registers? + runtime skip list (control cmds) */
++extern int surface_hib_replaywatch; /* nv.c */
++extern unsigned int surface_hib_replayskip[16]; /* nv.c */
++extern unsigned int surface_hib_replayskip_n; /* nv.c */
++static const NvU32 s_shWatchReg[] = { 0x616544, 0x6165d8, 0x6165dc, 0x616528, 0x616664, 0x611848, 0x616534, 0x616510, 0x616540, 0x612070, 0x612078, 0x610050, 0x6107ac };
++#define SH_WATCH_N (sizeof(s_shWatchReg) / sizeof(s_shWatchReg[0]))
++static NvU32 s_shWatchVal[SH_WATCH_N];
++static NvU32 s_shWatchLag;
++static void _surfaceHibWatch(OBJGPU *pGpu, SURFACE_HIB_REC *q, NvU32 n, NvU32 status)
++{
++    NvU32 i, v, lag;
++    NvBool bChg = NV_FALSE;
++    if (surface_hib_replaywatch == 0)
++        return;
++    for (i = 0; i < SH_WATCH_N; i++)
++    {
++        v = GPU_REG_RD32(pGpu, s_shWatchReg[i]);
++        if ((q != NULL) && (v != s_shWatchVal[i]))
++        {
++            bChg = NV_TRUE;
++            NV_PRINTF(LEVEL_ERROR, "surface-hib: replaywatch #%u %06x: %08x -> %08x\n", n, s_shWatchReg[i], s_shWatchVal[i], v);
++        }
++        s_shWatchVal[i] = v;
++    }
++    // 616518 and 61651c count frames together until something stops the second one
++    lag = GPU_REG_RD32(pGpu, 0x616518) - GPU_REG_RD32(pGpu, 0x61651c);
++    if ((q != NULL) && ((lag > 1) != (s_shWatchLag > 1)))
++    {
++        bChg = NV_TRUE;
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: replaywatch #%u 61651c lag: %u -> %u\n", n, s_shWatchLag, lag);
++    }
++    s_shWatchLag = lag;
++    if (bChg || ((q != NULL) && (surface_hib_replaywatch >= 2) && ((q->cmd >> 16) == 0x73 || (q->cmd >> 16) == 0x5070 || q->cmd == 0x73 || q->cmd == 0x5070)))
++    {
++        NvU32 *w = (NvU32 *)q->data + (sizeof(rpc_message_header_v) / 4);
++        NvBool bW = (q->storeLen >= sizeof(rpc_message_header_v) + 64);
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: replaywatch #%u %s fn=%u cmd/class=0x%x hClient=%x hObject=%x hParent=%x len=%u status 0x%x (first 0x%x) req %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
++                  n, bChg ? "CHANGED BY" : "disp", q->func, q->cmd, q->hClient, q->hObject, q->hParent, q->length, status, q->status,
++                  bW ? w[0] : 0, bW ? w[1] : 0, bW ? w[2] : 0, bW ? w[3] : 0, bW ? w[4] : 0, bW ? w[5] : 0, bW ? w[6] : 0, bW ? w[7] : 0,
++                  bW ? w[8] : 0, bW ? w[9] : 0, bW ? w[10] : 0, bW ? w[11] : 0, bW ? w[12] : 0, bW ? w[13] : 0, bW ? w[14] : 0, bW ? w[15] : 0);
++    }
++}
++static NvBool _surfaceHibReplaySkip(SURFACE_HIB_REC *rec)
++{
++    NvU32 i;
++    if (rec->func != NV_VGPU_MSG_FUNCTION_GSP_RM_CONTROL)
++        return NV_FALSE;
++    for (i = 0; (i < surface_hib_replayskip_n) && (i < 16); i++)
++        if (surface_hib_replayskip[i] == rec->cmd)
++            return NV_TRUE;
++    return NV_FALSE;
++}
++NV_STATUS
++kgspSurfaceHibReplay(OBJGPU *pGpu, KernelGsp *pKernelGsp)
++{
++    OBJRPC *pRpc = pKernelGsp->pRpc;
++    rpc_message_header_v *h = rpcGetVgpuMessageHeader(pRpc);
++    SURFACE_HIB_REC *rec, *r, *q;
++    NvU32 nSent = 0, nWaited = 0, nPollFail = 0, nMismatch = 0, nSame = 0, nPrinted = 0, nPrintedCtl = 0, nSkipped = 0;
++    NV_STATUS st = NV_OK;
++    NvU64 t0, t1;
++
++    kgspSurfaceHibRecStats(pGpu, "replay");
++    if (surface_hib_rpcrec != 1)
++    {
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: rpcrec: replay off (mode %d)\n", surface_hib_rpcrec);
++        return NV_OK;
++    }
++    if (s_shRecBroken)
++    {
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: rpcrec: record incomplete, no replay\n");
++        return NV_ERR_INVALID_STATE;
++    }
++
++    surface_hib_dispregs_dump("pre-replay");
++    osGetPerformanceCounter(&t0);
++    s_shRecReplaying = NV_TRUE;
++    _surfaceHibChanSave(pGpu);
++    {
++        // iter58: does the fresh GSP-RM take a device at all? If not, does it later?
++        NvU32 k;
++        NV_STATUS pst = _surfaceHibProbe(pGpu, "pre", 0);
++        for (k = 1; (pst != NV_OK) && (k <= 30); k++)
++        {
++            osDelay(100);
++            threadStateResetTimeout(pGpu);
++            pst = _surfaceHibProbe(pGpu, "pre-retry", k);
++        }
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: probe: before replay status=0x%x after %u retries\n", pst, k - 1);
++    }
++    _surfaceHibWatch(pGpu, NULL, 0, 0);
++    for (rec = s_shRecHead; rec != NULL; rec = r)
++    {
++        r = rec;
++        if (_surfaceHibReplaySkip(rec))
++        {
++            // iter86: leave this control out (whole record incl. continuation parts)
++            do { r = r->pNext; } while ((r != NULL) && r->bCont);
++            nSkipped++;
++            if (nSkipped <= 40)
++                NV_PRINTF(LEVEL_ERROR, "surface-hib: replayskip: after #%u skipped cmd=0x%x hClient=%x hObject=%x\n",
++                          nSent, rec->cmd, rec->hClient, rec->hObject);
++            continue;
++        }
++        do
++        {
++            NvU32 seq = 0;
++            portMemCopy(h, r->storeLen, r->data, r->storeLen);
++            if (r->copyLen > r->storeLen)
++                portMemSet((NvU8 *)h + r->storeLen, 0, r->copyLen - r->storeLen);
++            st = _kgspRpcSendMessage(pGpu, pRpc, r->bHasSeq ? &seq : NULL);
++            r->seq = seq;
++            if (st != NV_OK)
++            {
++                NV_PRINTF(LEVEL_ERROR, "surface-hib: rpcrec: replay send failed 0x%x at #%u fn=%u cmd=0x%x\n",
++                          st, nSent, r->func, r->cmd);
++                goto done;
++            }
++            nSent++;
++            r = r->pNext;
++        } while ((r != NULL) && r->bCont);
++
++        for (q = rec; q != r; q = q->pNext)
++        {
++            NvU32 result, status = 0;
++            if (!q->bWaited)
++                continue;
++            threadStateResetTimeout(pGpu);
++            st = _kgspRpcRecvPoll(pGpu, pRpc, q->func, q->seq);
++            nWaited++;
++            if (st != NV_OK)
++            {
++                nPollFail++;
++                NV_PRINTF(LEVEL_ERROR, "surface-hib: rpcrec: replay poll failed 0x%x at #%u fn=%u cmd=0x%x hClient=%x hObject=%x\n",
++                          st, nSent, q->func, q->cmd, q->hClient, q->hObject);
++                if (nPollFail >= 3)
++                    goto done;
++                continue;
++            }
++            result = h->rpc_result;
++            if (q->func == NV_VGPU_MSG_FUNCTION_GSP_RM_ALLOC)
++                status = ((rpc_gsp_rm_alloc_v03_00 *)h->rpc_message_data)->status;
++            else if (q->func == NV_VGPU_MSG_FUNCTION_GSP_RM_CONTROL)
++                status = ((rpc_gsp_rm_control_v03_00 *)h->rpc_message_data)->status;
++            if (nSent <= 40)
++            {
++                // iter58: the true start of the sequence, match or not
++                NvU32 *w = (NvU32 *)q->data + (sizeof(*h) / 4);
++                NV_PRINTF(LEVEL_ERROR, "surface-hib: rpcrec: seq #%u fn=%u cmd/class=0x%x hClient=%x hObject=%x hParent=%x len=%u cont=%d: result 0x%x status 0x%x (first 0x%x 0x%x) req %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
++                          nSent, q->func, q->cmd, q->hClient, q->hObject, q->hParent, q->length, (int)q->bCont,
++                          result, status, q->result, q->status,
++                          (q->storeLen >= sizeof(*h) + 80) ? w[0] : 0, (q->storeLen >= sizeof(*h) + 80) ? w[1] : 0,
++                          (q->storeLen >= sizeof(*h) + 80) ? w[2] : 0, (q->storeLen >= sizeof(*h) + 80) ? w[3] : 0,
++                          (q->storeLen >= sizeof(*h) + 80) ? w[4] : 0, (q->storeLen >= sizeof(*h) + 80) ? w[5] : 0,
++                          (q->storeLen >= sizeof(*h) + 80) ? w[6] : 0, (q->storeLen >= sizeof(*h) + 80) ? w[7] : 0,
++                          (q->storeLen >= sizeof(*h) + 80) ? w[8] : 0, (q->storeLen >= sizeof(*h) + 80) ? w[9] : 0,
++                          (q->storeLen >= sizeof(*h) + 80) ? w[10] : 0, (q->storeLen >= sizeof(*h) + 80) ? w[11] : 0,
++                          (q->storeLen >= sizeof(*h) + 80) ? w[12] : 0, (q->storeLen >= sizeof(*h) + 80) ? w[13] : 0,
++                          (q->storeLen >= sizeof(*h) + 80) ? w[14] : 0, (q->storeLen >= sizeof(*h) + 80) ? w[15] : 0,
++                          (q->storeLen >= sizeof(*h) + 80) ? w[16] : 0, (q->storeLen >= sizeof(*h) + 80) ? w[17] : 0,
++                          (q->storeLen >= sizeof(*h) + 80) ? w[18] : 0, (q->storeLen >= sizeof(*h) + 80) ? w[19] : 0);
++            }
++            if ((result != q->result) || (status != q->status))
++            {
++                nMismatch++;
++                if ((q->func == NV_VGPU_MSG_FUNCTION_GSP_RM_CONTROL) ? (nPrintedCtl++ < 30) : (nPrinted < 200))
++                {
++                    nPrinted++;
++                    NV_PRINTF(LEVEL_ERROR, "surface-hib: rpcrec: replay #%u fn=%u cmd/class=0x%x hClient=%x hObject=%x hParent=%x: result 0x%x status 0x%x (first boot: 0x%x 0x%x)\n",
++                              nSent, q->func, q->cmd, q->hClient, q->hObject, q->hParent,
++                              result, status, q->result, q->status);
++                }
++            }
++            else
++            {
++                nSame++;
++            }
++            _surfaceHibWatch(pGpu, q, nSent, status);
++        }
++    }
++    st = NV_OK;
++    NV_PRINTF(LEVEL_ERROR, "surface-hib: replayskip: %u controls skipped (list of %u)\n", nSkipped, surface_hib_replayskip_n);
++
++done:
++    _surfaceHibProbe(pGpu, "post", 40);
++    _surfaceHibChanRestore(pGpu);
++    s_shRecReplaying = NV_FALSE;
++    NV_PRINTF(LEVEL_ERROR, "surface-hib: rpcrec: PM-path controls not recorded so far: %llu (recpm=%d)\n", s_shRecPmSkipped, surface_hib_recpm);
++    kgspSurfaceHibChanDump(pGpu, "after-replay");
++    osGetPerformanceCounter(&t1);
++    surface_hib_dispregs_dump("post-replay");
++    NV_PRINTF(LEVEL_ERROR, "surface-hib: rpcrec: replay done status=0x%x sent=%u waited=%u same=%u mismatch=%u pollfail=%u in %llu ms, hInternal=%x/%x/%x\n",
++              st, nSent, nWaited, nSame, nMismatch, nPollFail, (t1 - t0) / 1000000ULL,
++              pGpu->hInternalClient, pGpu->hInternalDevice, pGpu->hInternalSubdevice);
++    return st;
++}
++
+ /*!
+  * Send init RPCs necessary for GSP-RM early boot before OBJGPU is created.
+  * GSP-RM will keep polling until these messages are sent.
+@@ -6407,6 +7438,58 @@
+ 
+     threadStateResetTimeout(pGpu);
+ 
++    {
++        // surface-hib (iter58): is the GSP_INIT input the same as at first boot?
++        static NvU64 *s_si; static NvU32 s_siCount;
++        static NvU8  *s_rt; static NvU32 s_rtSize;
++        NvU32 i, nd = 0;
++        if ((s_si == NULL) && (pKernelGsp->pEncodedSystemInfo != NULL))
++        {
++            s_siCount = pKernelGsp->encodedSystemInfoCount;
++            s_si = portMemAllocNonPaged(sizeof(NvU64) * (s_siCount + 1));
++            if (s_si != NULL)
++                portMemCopy(s_si, sizeof(NvU64) * s_siCount, pKernelGsp->pEncodedSystemInfo, sizeof(NvU64) * s_siCount);
++            if (pKernelGsp->pRegTable != NULL)
++            {
++                s_rtSize = pKernelGsp->regTableSize;
++                s_rt = portMemAllocNonPaged(s_rtSize + 1);
++                if (s_rt != NULL)
++                    portMemCopy(s_rt, s_rtSize, pKernelGsp->pRegTable, s_rtSize);
++            }
++        }
++        else if ((s_si != NULL) && (pKernelGsp->pEncodedSystemInfo != NULL))
++        {
++            NvU32 n = NV_MIN(s_siCount, pKernelGsp->encodedSystemInfoCount);
++            for (i = 0; i < n; i++)
++            {
++                if (s_si[i] != pKernelGsp->pEncodedSystemInfo[i])
++                {
++                    if (nd++ < 48)
++                        NV_PRINTF(LEVEL_ERROR, "surface-hib: initdiff: sysinfo[%u] first=0x%llx now=0x%llx (prev word 0x%llx)\n",
++                                  i, s_si[i], pKernelGsp->pEncodedSystemInfo[i], (i > 0) ? s_si[i - 1] : 0ULL);
++                }
++            }
++            NV_PRINTF(LEVEL_ERROR, "surface-hib: initdiff: sysinfo words first=%u now=%u differing=%u\n",
++                      s_siCount, pKernelGsp->encodedSystemInfoCount, nd);
++            nd = 0;
++            if ((s_rt != NULL) && (pKernelGsp->pRegTable != NULL))
++            {
++                NvU8 *b = (NvU8 *)pKernelGsp->pRegTable;
++                n = NV_MIN(s_rtSize, pKernelGsp->regTableSize);
++                for (i = 0; i < n; i++)
++                {
++                    if (s_rt[i] != b[i])
++                    {
++                        if (nd++ < 24)
++                            NV_PRINTF(LEVEL_ERROR, "surface-hib: initdiff: registry[%u] first=0x%02x now=0x%02x\n", i, s_rt[i], b[i]);
++                    }
++                }
++                NV_PRINTF(LEVEL_ERROR, "surface-hib: initdiff: registry bytes first=%u now=%u differing=%u\n",
++                          s_rtSize, pKernelGsp->regTableSize, nd);
++            }
++        }
++    }
++
+     status = gmcapiCommand(pGpu, GMCAPI_CMD_GSP_INIT,
+                            pKernelGsp->pEncodedSystemInfo,
+                            sizeof(NvU64) * pKernelGsp->encodedSystemInfoCount,
+@@ -6430,7 +7513,16 @@
+         _kgspHeartbeatInit(pGpu, pKernelGsp);
+     }
+ 
+-    if (pKernelGsp->pExternalBindata != NULL)
++    //
++    // surface-hib (iter53): on a zero-FB chip keep the external bindata
++    // (ucodes_*.bin radix3). A hibernate resume boots a fresh GSP-RM
++    // (surface_hib_bootmode=4) and that GSP-RM needs bindataArgs again:
++    // without it its bindata loader callback is never registered and the
++    // first engine state-init that acquires an external ucode fails GSP_INIT
++    // with 0x40 (hibsess52a firmware log, assert at 0x100df12).
++    //
++    if ((pKernelGsp->pExternalBindata != NULL) &&
++        !pGpu->pGpuArch->bGpuArchIsZeroFb)
+     {
+         memdescFree(pKernelGsp->pExternalBindata);
+         memdescDestroy(pKernelGsp->pExternalBindata);
+@@ -7014,6 +8106,7 @@
+             suspendReq.flags |= GMCAPI_GSP_SUSPEND_FLAGS_HIBERNATE;
+ 
+         NV_PRINTF(LEVEL_NOTICE, "unloading GSP-RM (suspend flags 0x%llx)\n", suspendReq.flags);
++        kgspSurfaceHibRecStats(pGpu, "unload");
+ 
+         // fire-and-forget RPC, control returns immediately
+         rpcStatus = gmcapiCommand(pGpu, GMCAPI_CMD_GSP_SUSPEND,
+diff -ruN a/src/nvidia/src/kernel/gpu/gsp/message_queue_cpu.c b/src/nvidia/src/kernel/gpu/gsp/message_queue_cpu.c
+--- a/src/nvidia/src/kernel/gpu/gsp/message_queue_cpu.c
++++ b/src/nvidia/src/kernel/gpu/gsp/message_queue_cpu.c
+@@ -339,6 +339,49 @@
+     return nvStatus;
+ }
+ 
++/*
++ * surface-hib (iter35): GSP-RM was cold-booted behind our back (hibernate
++ * through a real reset). Dump both queue headers, then re-create the command
++ * queue TX side so that both ends start from an empty queue again.
++ */
++NV_STATUS GspMsgQueueSurfaceHibReinit(OBJGPU *pGpu, MESSAGE_QUEUE_INFO *pMQI)
++{
++    int nRet;
++    NvU32 cmdHead, cmdTail;
++    NvU32 *c, *s;
++
++    if ((pMQI == NULL) || (pMQI->pCommandQueue == NULL) || (pMQI->pStatusQueue == NULL))
++        return NV_ERR_INVALID_STATE;
++
++    c = (NvU32 *)pMQI->pCommandQueue;
++    s = (NvU32 *)pMQI->pStatusQueue;
++    NV_PRINTF(LEVEL_ERROR, "surface-hib: cold-init: cmdq hdr %08x %08x %08x %08x %08x %08x %08x %08x | rx %08x\n",
++              c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8]);
++    NV_PRINTF(LEVEL_ERROR, "surface-hib: cold-init: statq hdr %08x %08x %08x %08x %08x %08x %08x %08x | rx %08x\n",
++              s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8]);
++
++    nRet = msgqInit(&pMQI->hQueue, pMQI->pMetaData);
++    if (nRet < 0)
++    {
++        NV_PRINTF(LEVEL_ERROR, "surface-hib: cold-init: msgqInit failed: %d\n", nRet);
++        return NV_ERR_GENERIC;
++    }
++
++    NV_ASSERT_OK_OR_RETURN(gpuGetGspMsgQueueRegisters(pGpu, RPC_TASK_RM_QUEUE_IDX, &cmdHead, &cmdTail, NULL, NULL));
++
++    nRet = msgqTxCreate(pMQI->hQueue,
++                pMQI->pCommandQueue,
++                pMQI->commandQueueSize,
++                pMQI->queueElementSizeMin,
++                pMQI->queueHeaderAlign,
++                pMQI->queueElementAlign,
++                pGpu,
++                cmdHead,
++                cmdTail);
++    NV_PRINTF(LEVEL_ERROR, "surface-hib: cold-init: msgqTxCreate = %d\n", nRet);
++    return (nRet < 0) ? NV_ERR_GENERIC : NV_OK;
++}
++
+ NV_STATUS GspStatusQueueInit(OBJGPU *pGpu, MESSAGE_QUEUE_INFO **ppMQI)
+ {
+     NV_STATUS  nvStatus = NV_ERR_GENERIC;
+diff -ruN a/src/nvidia/src/kernel/gpu/mem_mgr/arch/maxwell/virt_mem_allocator_gm107.c b/src/nvidia/src/kernel/gpu/mem_mgr/arch/maxwell/virt_mem_allocator_gm107.c
+--- a/src/nvidia/src/kernel/gpu/mem_mgr/arch/maxwell/virt_mem_allocator_gm107.c
++++ b/src/nvidia/src/kernel/gpu/mem_mgr/arch/maxwell/virt_mem_allocator_gm107.c
+@@ -2263,6 +2263,27 @@
+         mapIter.bReadPtes       = readPte;
+         mapIter.kindNoCompr     = kindNoCompression;
+         mapIter.bCompr          = memmgrIsKind_HAL(pMemoryManager, FB_IS_KIND_COMPRESSIBLE, pComprInfo->kind);
++        //
++        // surface-hib (iter99): the firmware zeroes the CBC (compression tag)
++        // backing store on a hibernate resume, so every compressed surface
++        // from before the hibernate reads back as garbage. With
++        // surface_hib_nocompr=1 all mappings get the uncompressed kind.
++        //
++        if (mapIter.bCompr)
++        {
++            extern int surface_hib_nocompr; /* nv.c */
++            extern unsigned long surface_hib_nocompr_count; /* nv.c */
++            if (surface_hib_nocompr)
++            {
++                mapIter.bCompr = NV_FALSE;
++                surface_hib_nocompr_count++;
++            }
++            else
++            {
++                extern unsigned long surface_hib_compr_count; /* nv.c */
++                surface_hib_compr_count++;
++            }
++        }
+         mapIter.bUpdatePhysAddr = !!(flags & DMA_UPDATE_VASPACE_FLAGS_UPDATE_PADDR);
+         mapIter.bUpdateCompr    = !!(flags & DMA_UPDATE_VASPACE_FLAGS_UPDATE_COMPR);
+         mapIter.fabricAddr      = fabricAddr;
+diff -ruN a/src/nvidia/src/kernel/gpu/mem_mgr/channel_utils.c b/src/nvidia/src/kernel/gpu/mem_mgr/channel_utils.c
+--- a/src/nvidia/src/kernel/gpu/mem_mgr/channel_utils.c
++++ b/src/nvidia/src/kernel/gpu/mem_mgr/channel_utils.c
+@@ -439,6 +439,20 @@
+         NV_ASSERT_OR_RETURN(pPutIndex != NULL, NV_ERR_INVALID_STATE);
+         *pPutIndex = putIndex;
+     }
++    else
++    {
++        // surface-hib (iter66): why is the ring full?
++        static NvU32 s_n;
++        extern void kgspSurfaceHibChanDump(OBJGPU *pGpu, const char *tag); /* kernel_gsp.c */
++        if (s_n < 4)
++        {
++            NV_PRINTF(LEVEL_ERROR, "surface-hib: cediag: ring full: ch %u hClient=%x get(sema)=%u put=%u lastSubmitted=%u entries=%u finishPayload=%u\n",
++                      pChannel->channelId, pChannel->hClient, getIndex, putIndex, pChannel->lastSubmittedEntry,
++                      pChannel->channelNumGpFifioEntries, READ_CHANNEL_PAYLOAD_SEMA(pChannel));
++            kgspSurfaceHibChanDump(pGpu, "ce-timeout");
++            s_n++;
++        }
++    }
+ 
+     return status;
+ }
+diff -ruN a/src/nvidia/src/kernel/gpu/mem_mgr/mem_mgr_pwr_mgmt.c b/src/nvidia/src/kernel/gpu/mem_mgr/mem_mgr_pwr_mgmt.c
+--- a/src/nvidia/src/kernel/gpu/mem_mgr/mem_mgr_pwr_mgmt.c
++++ b/src/nvidia/src/kernel/gpu/mem_mgr/mem_mgr_pwr_mgmt.c
+@@ -219,39 +219,46 @@
+         {
+             KernelGsp *pKernelGsp = GPU_GET_KERNEL_GSP(pGpu);
+ 
+-            if ((pKernelGsp != NULL) && (pKernelGsp->pSRMetaDescriptor != NULL))
++            //
++            // iter74: query the carveouts in every hibernate mode. Before, this was inside the
++            // SR-meta block, so surface_hib_mode=1 (no SR meta) never saved the display carveout.
++            //
+             {
+-                NV_STATUS srStatus;
+-                NV2080_CTRL_FB_GET_CARVEOUT_REGION_INFO_PARAMS coParams;
+-                NvU32 coIdx;
++            NV2080_CTRL_FB_GET_CARVEOUT_REGION_INFO_PARAMS coParams;
++            NvU32 coIdx;
+ 
+-                //
+-                // The display carveouts GSP-RM knows about (0=DISPLAY_FRM, 1=DISPLAY_FRM_RESERVED,
+-                // 2=UEFI). They are outside System RAM, so the OS layer saves/restores them
+-                // around a hibernate itself (nv.c, surface_hib_carve).
+-                //
+-                surface_hib_co_count = 0;
+-                portMemSet(&coParams, 0, sizeof(coParams));
+-                if (memmgrGetCarveoutRegionInfo(pGpu, pMemoryManager, &coParams) == NV_OK)
+-                {
+-                    for (coIdx = 0; (coIdx < coParams.numCarveoutRegions) &&
+-                                    (coIdx < NV2080_CTRL_FB_GET_CARVEOUT_REGION_INFO_MAX_ENTRIES) &&
+-                                    (coIdx < 8); coIdx++)
+-                    {
+-                        NV_PRINTF(LEVEL_ERROR, "surface-hib: carveout[%u] type=%u base=0x%llx size=0x%llx\n",
+-                                  coIdx, (NvU32)coParams.carveoutRegion[coIdx].carveoutType,
+-                                  coParams.carveoutRegion[coIdx].base,
+-                                  coParams.carveoutRegion[coIdx].size);
+-                        surface_hib_co_base[coIdx] = coParams.carveoutRegion[coIdx].base;
+-                        surface_hib_co_size[coIdx] = coParams.carveoutRegion[coIdx].size;
+-                        surface_hib_co_type[coIdx] = (NvU32)coParams.carveoutRegion[coIdx].carveoutType;
+-                        surface_hib_co_count = coIdx + 1;
+-                    }
+-                }
+-                else
++            //
++            // The display carveouts GSP-RM knows about (0=DISPLAY_FRM, 1=DISPLAY_FRM_RESERVED,
++            // 2=UEFI). They are outside System RAM, so the OS layer saves/restores them
++            // around a hibernate itself (nv.c, surface_hib_carve).
++            //
++            surface_hib_co_count = 0;
++            portMemSet(&coParams, 0, sizeof(coParams));
++            if (memmgrGetCarveoutRegionInfo(pGpu, pMemoryManager, &coParams) == NV_OK)
++            {
++                for (coIdx = 0; (coIdx < coParams.numCarveoutRegions) &&
++                                (coIdx < NV2080_CTRL_FB_GET_CARVEOUT_REGION_INFO_MAX_ENTRIES) &&
++                                (coIdx < 8); coIdx++)
+                 {
+-                    NV_PRINTF(LEVEL_ERROR, "surface-hib: carveout region query failed\n");
++                    NV_PRINTF(LEVEL_ERROR, "surface-hib: carveout[%u] type=%u base=0x%llx size=0x%llx\n",
++                              coIdx, (NvU32)coParams.carveoutRegion[coIdx].carveoutType,
++                              coParams.carveoutRegion[coIdx].base,
++                              coParams.carveoutRegion[coIdx].size);
++                    surface_hib_co_base[coIdx] = coParams.carveoutRegion[coIdx].base;
++                    surface_hib_co_size[coIdx] = coParams.carveoutRegion[coIdx].size;
++                    surface_hib_co_type[coIdx] = (NvU32)coParams.carveoutRegion[coIdx].carveoutType;
++                    surface_hib_co_count = coIdx + 1;
+                 }
++            }
++            else
++            {
++                NV_PRINTF(LEVEL_ERROR, "surface-hib: carveout region query failed\n");
++            }
++            }
++
++            if ((pKernelGsp != NULL) && (pKernelGsp->pSRMetaDescriptor != NULL))
++            {
++                NV_STATUS srStatus;
+ 
+                 srStatus = _surfaceHibFbsrInit(pGpu, pMemoryManager);
+ 
+diff -ruN a/src/nvidia-modeset/include/nvkms-rmapi.h b/src/nvidia-modeset/include/nvkms-rmapi.h
+--- a/src/nvidia-modeset/include/nvkms-rmapi.h
++++ b/src/nvidia-modeset/include/nvkms-rmapi.h
+@@ -47,6 +47,11 @@
+     void **ppAddress,
+     NvU64 *pLimit);
+ 
++/* surface-hib iter73 */
++void nvSurfaceHibTraceStart(NvU64 durUsec);
++void nvSurfaceHibTraceStep(const char *step);
++void nvSurfaceHibTraceSummary(const char *tag);
++
+ NvU32 nvRmApiControl(
+     NvU32 hClient,
+     NvU32 hObject,
+diff -ruN a/src/nvidia-modeset/os-interface/include/nvidia-modeset-os-interface.h b/src/nvidia-modeset/os-interface/include/nvidia-modeset-os-interface.h
+--- a/src/nvidia-modeset/os-interface/include/nvidia-modeset-os-interface.h
++++ b/src/nvidia-modeset/os-interface/include/nvidia-modeset-os-interface.h
+@@ -162,6 +162,9 @@
+                          const void *kptr,
+                          size_t n);
+ void   nvkms_yield      (void);
++void   nvkms_surface_hib_kick_sync(void);   /* surface-hib iter81 */
++void   nvkms_surface_hib_kick_report(void);
++void   nvkms_surface_hib_boot_trace(void);  /* surface-hib iter85 */
+ void   nvkms_dump_stack (void);
+ NvBool nvkms_syncpt_op  (enum NvKmsSyncPtOp op,
+                          NvKmsSyncPtOpParams *params);
+diff -ruN a/src/nvidia-modeset/src/nvkms.c b/src/nvidia-modeset/src/nvkms.c
+--- a/src/nvidia-modeset/src/nvkms.c
++++ b/src/nvidia-modeset/src/nvkms.c
+@@ -6861,11 +6861,21 @@
+         NVDevEvoPtr pDevEvo, pDevEvo_tmp;
+         FOR_ALL_EVO_DEVS_SAFE(pDevEvo, pDevEvo_tmp) {
+             nvEvoLogDevDebug(pDevEvo, EVO_LOG_INFO, "Resuming");
++            nvSurfaceHibTraceStart(3600ULL * 1000000ULL); /* surface-hib iter73 */
++            nvSurfaceHibTraceStep("nvKmsResume begin");
++            {
++                extern NvU32 nvSurfaceHibKickArmed; /* surface-hib iter81/82 */
++                nvSurfaceHibKickArmed = 16;
++            }
+ 
+             if (nvResumeDevEvo(pDevEvo)) {
++                nvSurfaceHibTraceStep("nvResumeDevEvo ok");
+                 nvDPSetAllowMultiStreaming(pDevEvo, TRUE /* allowMST */);
++                nvSurfaceHibTraceStep("AllowMST done");
+                 EnableAndSetupVblankSyncObjectForAllOpens(pDevEvo);
++                nvSurfaceHibTraceStep("VblankSync done");
+                 AllocSurfaceCtxDmasForAllOpens(pDevEvo);
++                nvSurfaceHibTraceStep("SurfaceCtxDmas done");
+ 
+                 if (pDevEvo->modesetOwner == NULL) {
+                     // Hardware state was lost, so we need to force a console
+@@ -6874,6 +6884,13 @@
+                     RestoreConsole(pDevEvo);
+                 }
+             }
++            nvSurfaceHibTraceStep("nvKmsResume end");
++            {
++                extern NvU32 nvSurfaceHibKickArmed; /* surface-hib iter82 */
++                nvSurfaceHibKickArmed = 0;
++            }
++            nvSurfaceHibTraceSummary("resume");
++            nvSurfaceHibTraceStart(60ULL * 1000000ULL);
+         }
+     }
+ }
+diff -ruN a/src/nvidia-modeset/src/nvkms-dma.c b/src/nvidia-modeset/src/nvkms-dma.c
+--- a/src/nvidia-modeset/src/nvkms-dma.c
++++ b/src/nvidia-modeset/src/nvkms-dma.c
+@@ -34,6 +34,12 @@
+ 
+ static void EvoCoreKickoff(NVDmaBufferEvoPtr push_buffer, NvU32 putOffset);
+ 
++/* surface-hib iter81: set by nvKmsResume; the first core channel kickoff after
++ * it is sent at a fixed phase after the end of vblank (see nv.c). */
++/* iter82: counter; EVERY core kickoff during nvKmsResume is synced (the first
++ * one is channel setup, not the head-shutdown update). */
++NvU32 nvSurfaceHibKickArmed = 0;
++
+ void nvDmaKickoffEvo(NVEvoChannelPtr pChannel)
+ {
+     NVDmaBufferEvoPtr p = &pChannel->pb;
+@@ -43,6 +49,14 @@
+         return;
+     }
+ 
++    if ((nvSurfaceHibKickArmed != 0) && ((pChannel->hwclass & 0xff) == 0x7d)) {
++        nvSurfaceHibKickArmed--;
++        nvkms_surface_hib_kick_sync();
++        EvoCoreKickoff(p, putOffset);
++        nvkms_surface_hib_kick_report();
++        return;
++    }
++
+     EvoCoreKickoff(p, putOffset);
+ }
+ 
+@@ -224,7 +238,8 @@
+         {
+             nvEvoLogDisp(pDispEvo, EVO_LOG_WARN,
+                          "Lost display notification (%d:0x%08x); "
+-                         "continuing.", sd, val);
++                         "continuing. (surface-hib: offset %d put 0x%x)",
++                         sd, val, offset, p->put_offset);
+             EvoWriteNotifier(pNotifier, done_value << done_base_bit);
+             return TRUE;
+         }
+diff -ruN a/src/nvidia-modeset/src/nvkms-evo.c b/src/nvidia-modeset/src/nvkms-evo.c
+--- a/src/nvidia-modeset/src/nvkms-evo.c
++++ b/src/nvidia-modeset/src/nvkms-evo.c
+@@ -5223,6 +5223,13 @@
+         pDevEvo->coreInitMethodsPending = TRUE;
+     }
+ 
++    nvSurfaceHibTraceStep("core channel set up, GetCapabilities");
++    {
++        extern NvU32 nvSurfaceHibKickArmed; /* surface-hib iter85: not in a resume = boot */
++        if (nvSurfaceHibKickArmed == 0) {
++            nvkms_surface_hib_boot_trace();
++        }
++    }
+     bRet = pDevEvo->hal->GetCapabilities(pDevEvo);
+ 
+     if (!bRet) {
+@@ -5240,6 +5247,7 @@
+ 
+     nvAssert(pDevEvo->numWindows > 0);
+ 
++    nvSurfaceHibTraceStep("caps done, window channels");
+     if (!nvRMAllocateWindowChannels(pDevEvo)) {
+         nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
+                     "Failed to allocate display engine window channels");
+@@ -5262,12 +5270,14 @@
+         pDevEvo->hal->InitHwHeadMultiTileConfig(pDevEvo);
+     }
+ 
++    nvSurfaceHibTraceStep("window channels done, cursor");
+     // Allocate and map the cursor controls for all heads
+     bRet = nvAllocCursorEvo(pDevEvo);
+     if (!bRet) {
+         goto failed;
+     }
+ 
++    nvSurfaceHibTraceStep("cursor done, nvRmResumeDP");
+     // Resume the DisplayPort library's control of the device.
+     if (!nvRmResumeDP(pDevEvo)) {
+         nvEvoLogDev(
+@@ -5277,6 +5287,7 @@
+         goto failed;
+     }
+ 
++    nvSurfaceHibTraceStep("nvRmResumeDP done, InitApiHeadState");
+     if (!InitApiHeadState(pDevEvo)) {
+         nvEvoLogDev(pDevEvo, EVO_LOG_ERROR,
+                     "Failed to initialize the api heads.");
+@@ -5289,6 +5300,7 @@
+         nvRmRegisterRgInterruptCallback(pDispEvo);
+     }
+ 
++    nvSurfaceHibTraceStep("backlight/rg callbacks done");
+     InitRgSemaDma(pDevEvo);
+ 
+     // Allow GC6 if no heads are active.
+@@ -5551,6 +5563,7 @@
+         return FALSE;
+     }
+ 
++    nvSurfaceHibTraceStep("nvAllocCoreChannelEvo done");
+     nvUpdateGpuCpuTimeDiff(pDevEvo);
+ 
+     /*
+@@ -5583,6 +5596,7 @@
+         }
+     }
+ 
++    nvSurfaceHibTraceStep("SOR restore done");
+     AllocDIFRState(pDevEvo);
+ 
+     return TRUE;
+diff -ruN a/src/nvidia-modeset/src/nvkms-rmapi-dgpu.c b/src/nvidia-modeset/src/nvkms-rmapi-dgpu.c
+--- a/src/nvidia-modeset/src/nvkms-rmapi-dgpu.c
++++ b/src/nvidia-modeset/src/nvkms-rmapi-dgpu.c
+@@ -78,6 +78,50 @@
+     return ops.params.allocMemory64.status;
+ }
+ 
++/* surface-hib iter73: trace of RM controls during/after nvKmsResume, to find
++ * which control loop eats 213 s + 120 s after a hibernate (hibsess70a/72a). */
++#include "nvkms-utils.h"
++static NvU64 shTraceUntil;
++static NvU64 shLastSummary;
++static NvU32 shLines;
++static struct {
++    NvU32 cmd, count, fail, lastStatus;
++    NvU64 usec;
++} shStat[64];
++
++void nvSurfaceHibTraceSummary(const char *tag)
++{
++    NvU32 i;
++    for (i = 0; i < 64 && shStat[i].cmd != 0; i++) {
++        nvEvoLog(EVO_LOG_WARN,
++                 "surface-hib: ctltrace[%s]: cmd 0x%08x count %d fail %d "
++                 "last 0x%x total %d ms", tag, shStat[i].cmd, shStat[i].count,
++                 shStat[i].fail, shStat[i].lastStatus,
++                 (NvU32)(shStat[i].usec / 1000));
++    }
++}
++
++void nvSurfaceHibTraceStep(const char *step)
++{
++    if (shTraceUntil != 0) {
++        nvEvoLog(EVO_LOG_WARN, "surface-hib: step %s", step);
++    }
++}
++
++void nvSurfaceHibTraceStart(NvU64 durUsec)
++{
++    if (durUsec == 0) {
++        shTraceUntil = 0;
++        return;
++    }
++    if (shTraceUntil == 0) {
++        nvkms_memset(shStat, 0, sizeof(shStat));
++        shLines = 0;
++    }
++    shLastSummary = nvkms_get_usec();
++    shTraceUntil = shLastSummary + durUsec;
++}
++
+ NvU32 nvRmApiControl(
+     NvU32 hClient,
+     NvU32 hObject,
+@@ -86,6 +130,8 @@
+     NvU32 paramsSize)
+ {
+     nvidia_kernel_rmapi_ops_t ops = { 0 };
++    NvU64 t0 = 0, t1;
++    NvU32 i;
+ 
+     ops.op = NV04_CONTROL;
+ 
+@@ -95,8 +141,45 @@
+     ops.params.control.params     = NV_PTR_TO_NvP64(pParams);
+     ops.params.control.paramsSize = paramsSize;
+ 
++    if (shTraceUntil != 0) {
++        t0 = nvkms_get_usec();
++    }
++
+     nvkms_call_rm(&ops);
+ 
++    if (shTraceUntil != 0) {
++        const NvU32 st = ops.params.control.status;
++        t1 = nvkms_get_usec();
++        for (i = 0; i < 63 && shStat[i].cmd != 0 && shStat[i].cmd != cmd; i++);
++        shStat[i].cmd = cmd;
++        shStat[i].count++;
++        shStat[i].usec += t1 - t0;
++        if (st != 0) {
++            shStat[i].fail++;
++            shStat[i].lastStatus = st;
++        }
++        if ((st != 0 || (t1 - t0) > 100000) && shLines < 300) {
++            const NvU32 *w = (const NvU32 *)pParams;
++            shLines++;
++            nvEvoLog(EVO_LOG_WARN,
++                     "surface-hib: ctl 0x%08x obj 0x%x status 0x%x %d ms "
++                     "p %08x %08x %08x %08x", cmd, hObject, st,
++                     (NvU32)((t1 - t0) / 1000),
++                     (w && paramsSize >= 4) ? w[0] : 0,
++                     (w && paramsSize >= 8) ? w[1] : 0,
++                     (w && paramsSize >= 12) ? w[2] : 0,
++                     (w && paramsSize >= 16) ? w[3] : 0);
++        }
++        if (t1 - shLastSummary > 10000000ULL) {
++            shLastSummary = t1;
++            nvSurfaceHibTraceSummary("10s");
++        }
++        if (t1 > shTraceUntil) {
++            nvSurfaceHibTraceSummary("end");
++            shTraceUntil = 0;
++        }
++    }
++
+     return ops.params.control.status;
+ }
+ 
+diff -ruN a/src/nvidia-modeset/src/nvkms-rm.c b/src/nvidia-modeset/src/nvkms-rm.c
+--- a/src/nvidia-modeset/src/nvkms-rm.c
++++ b/src/nvidia-modeset/src/nvkms-rm.c
+@@ -2586,6 +2586,11 @@
+     NV0073_CTRL_SYSTEM_GET_CONNECT_STATE_PARAMS params = { 0 };
+     NVDevEvoPtr pDevEvo = pDispEvo->pDevEvo;
+     NvU32 ret;
++    /* surface-hib iter70: the vendor loop below has no bound; after a cold
++     * GSP-RM re-init (hibernate) RM can answer NOT_READY forever and the
++     * resume notifier never returns (hibsess65a, hibsess69a). */
++    NvU64 shStartTime = 0;
++    NvU32 shTries = 0;
+ 
+     if (pDevEvo->displaylessHw) {
+         return DisplaylessRmGetConnectedDpys(pDispEvo, dpyIdList);
+@@ -2613,6 +2618,17 @@
+             params.retryTimeMs = 20;
+         }
+ 
++        shTries++;
++        if (params.retryTimeMs > 0 &&
++            nvExceedsTimeoutUSec(pDevEvo, &shStartTime, 4000000)) {
++            nvEvoLogDisp(pDispEvo, EVO_LOG_ERROR,
++                         "surface-hib: GET_CONNECT_STATE not ready after "
++                         "%d tries (ret 0x%x retryTimeMs %d mask 0x%x): "
++                         "giving up", shTries, ret, params.retryTimeMs,
++                         nvDpyIdListToNvU32(dpyIdList));
++            break;
++        }
++
+         if (params.retryTimeMs > 0) {
+             nvkms_usleep(params.retryTimeMs * 1000);
+         } else {
+@@ -2620,6 +2636,13 @@
+         }
+     } while(params.retryTimeMs > 0);
+ 
++    if (shTries > 1) {
++        nvEvoLogDisp(pDispEvo, EVO_LOG_WARN,
++                     "surface-hib: GET_CONNECT_STATE took %d tries "
++                     "(ret 0x%x, mask 0x%x -> 0x%x)", shTries, ret,
++                     nvDpyIdListToNvU32(dpyIdList), params.displayMask);
++    }
++
+     if (ret == NVOS_STATUS_SUCCESS) {
+         return nvNvU32ToDpyIdList(params.displayMask);
+     } else {
+@@ -2651,9 +2674,12 @@
+                 continue;
+             }
+ 
++            nvSurfaceHibTraceStep(plugged ? "nvDPResume plugged" :
++                                            "nvDPResume unplugged");
+             if (!nvDPResume(pConnectorEvo->pDpLibConnector, plugged)) {
+                 goto failed;
+             }
++            nvSurfaceHibTraceStep("nvDPResume returned");
+         }
+     }
+ 
